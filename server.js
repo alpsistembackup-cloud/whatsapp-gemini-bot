@@ -10,12 +10,14 @@ const {
   GEMINI_MODEL = "gemini-2.5-flash",
   WHATSAPP_TOKEN,
   WHATSAPP_PHONE_NUMBER_ID,
-  WHATSAPP_VERIFY_TOKEN
+  WHATSAPP_VERIFY_TOKEN,
+  SHEETS_WEBHOOK_URL
 } = process.env;
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true, model: GEMINI_MODEL });
 });
+
 app.get("/privacy", (_req, res) => {
   res.type("html").send(`<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>Asistan Gizlilik Politikası</title></head><body>
 <h1>Asistan Gizlilik Politikası</h1>
@@ -30,6 +32,7 @@ app.get("/data-deletion", (_req, res) => {
 <p>Asistan WhatsApp botu üzerinden işlenen verilerinizin silinmesini talep etmek için telefon numaranızla birlikte <strong>info@ultrahukuk.com</strong> adresine e-posta gönderebilirsiniz. Talepler en geç 7 iş günü içinde sonuçlandırılır.</p>
 </body></html>`);
 });
+
 // Meta Webhook Dogrulama (GET)
 app.get("/webhook", (req, res) => {
   const mode = req.query["hub.mode"];
@@ -47,20 +50,41 @@ app.get("/webhook", (req, res) => {
 app.post("/webhook", async (req, res) => {
   res.sendStatus(200);
 
+  let from = "";
+  let userText = "";
   try {
     const message = req.body?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
     if (!message || message.type !== "text") return;
 
-    const from = message.from;
-    const userText = message.text?.body?.trim();
+    from = message.from;
+    userText = message.text?.body?.trim();
     if (!userText) return;
 
+    console.log("[GELEN]", from, userText);
     const replyText = await askGemini(userText);
     await sendWhatsAppMessage(from, replyText);
+    console.log("[YANIT]", from, replyText);
+    await logToSheet({ from, userText, replyText, status: "Başarılı" });
   } catch (err) {
     console.error("[HATA] Mesaj islenemedi:", err.message);
+    if (from || userText) {
+      await logToSheet({ from, userText, replyText: err.message, status: "Hata" });
+    }
   }
 });
+
+async function logToSheet(payload) {
+  if (!SHEETS_WEBHOOK_URL) return;
+  try {
+    await fetch(SHEETS_WEBHOOK_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+  } catch (err) {
+    console.error("[HATA] Google Sheets kaydi basarisiz:", err.message);
+  }
+}
 
 async function askGemini(prompt) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
