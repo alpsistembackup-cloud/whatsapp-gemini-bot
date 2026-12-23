@@ -99,6 +99,30 @@ function compactRecord(item) {
   return Object.keys(out).length > 0 ? out : item;
 }
 
+function sanitizeRecord(item) {
+  if (!item || typeof item !== "object") return item;
+  const out = {};
+  for (const [k, v] of Object.entries(item)) {
+    if (/password|hash|secret|tokenKey|privateKey/i.test(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function toArray(val) {
+  if (Array.isArray(val)) return val;
+  if (!val || typeof val !== "object") return [];
+  for (const key of ["lawyers", "users", "rows", "items", "entries", "records", "logs", "data"]) {
+    if (Array.isArray(val[key])) return val[key];
+  }
+  return [];
+}
+
+function matchesQuery(item, terms) {
+  const text = JSON.stringify(item || "").toLowerCase();
+  return terms.some((t) => t.length >= 2 && text.includes(t));
+}
+
 function extractCompactLawyers(overviewData, ledgerData, usersData) {
   const ov = overviewData && typeof overviewData === "object" ? overviewData : {};
   const ld = ledgerData && typeof ledgerData === "object" ? ledgerData : {};
@@ -115,21 +139,8 @@ function extractCompactLawyers(overviewData, ledgerData, usersData) {
       ? ov.applications.map(compactRecord)
       : [];
 
-  const ledgerList = Array.isArray(ld)
-    ? ld.map(compactRecord)
-    : Array.isArray(ld.lawyers)
-      ? ld.lawyers.map(compactRecord)
-      : Array.isArray(ld.rows)
-        ? ld.rows.map(compactRecord)
-        : Array.isArray(ld.items)
-          ? ld.items.map(compactRecord)
-          : [];
-
-  const usersList = Array.isArray(usersData)
-    ? usersData.map(compactRecord)
-    : Array.isArray(usersData?.users)
-      ? usersData.users.map(compactRecord)
-      : [];
+  const ledgerList = toArray(ld).map(compactRecord);
+  const usersList = toArray(usersData).map(compactRecord);
 
   return {
     ok: true,
@@ -139,7 +150,6 @@ function extractCompactLawyers(overviewData, ledgerData, usersData) {
       ledgerLawyers: ledgerList.length,
       registeredUsers: usersList.length
     },
-    overviewKeys: Object.keys(ov).filter((k) => !/module/i.test(k)),
     lawyers: overviewLawyers,
     pendingRegistrations,
     ledger: ledgerList,
@@ -154,7 +164,7 @@ app.get("/health", (_req, res) => {
     adminBridge: isBridgeReady(),
     modes: ["dilek", "alp"],
     fullAdminExec: true,
-    capabilities: ["lawyers-compact", "visitor-analytics", "full-admin"]
+    capabilities: ["lawyers-compact", "lawyer-diagnostics", "visitor-analytics", "full-admin"]
   });
 });
 
@@ -215,7 +225,7 @@ app.post("/webhook", async (req, res) => {
           mode = "dilek";
           if (!switchReq.rest) {
             replyText =
-              "DİLEK (Ultrahukuk Tam Yönetim) modu aktif. Avukat hesapları, aktif/pasif işlemleri, web ziyaretçi takibi ve tüm admin komutları hazır.\nKişisel asistana dönmek için 'ALP' yazın.";
+              "DİLEK (Ultrahukuk Tam Yönetim) modu aktif. Avukat hesapları, hata teşhisi, aktif/pasif işlemleri, web ziyaretçi takibi ve tüm admin komutları hazır.\nKişisel asistana dönmek için 'ALP' yazın.";
           } else {
             effectivePrompt = switchReq.rest;
           }
@@ -339,16 +349,38 @@ async function callUltrahukukAdmin(path, { method = "GET", body, actorPhone }) {
   }
 }
 
+async function execAdminGet(path, actorPhone) {
+  return await callUltrahukukAdmin("/api/bot-admin/exec", {
+    method: "POST",
+    body: { method: "GET", path },
+    actorPhone
+  });
+}
+
 const ADMIN_TOOLS = [
   {
     functionDeclarations: [
       {
+        name: "ultrahukuk_diagnose_lawyer",
+        description: "Belirli bir avukatin/kullanicinin neden hata aldigini, hesap detaylarini (abonelik suresi, donanim kilidi, onay/aktif durumu, token/kota bakiyesi, beyaz liste, Gemini kullanimi, denetim gunlugu ve sistem durumu) tek seferde derinlemesine inceler.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            query: {
+              type: "STRING",
+              description: "Avukatin adi, e-postasi, sicil numarasi veya ID'si (ornegin 'Osman Turgut 8109 av.osmanturgut@gmail.com')."
+            }
+          },
+          required: ["query"]
+        }
+      },
+      {
         name: "ultrahukuk_get_web_visitors",
-        description: "Admin panelindeki web takip programindan siteye kac kisinin giris yaptigi, toplam ziyaret, tekil ziyaretci, toplam islem ve sayfa dagilimi verilerini (/api/admin/ops-hub/visitor-analytics) getirir."
+        description: "Admin panelindeki web takip programindan siteye kac kisinin giris yaptigi, toplam ziyaret, tekil ziyaretci, toplam islem ve sayfa dagilimi verilerini getirir."
       },
       {
         name: "ultrahukuk_get_lawyers",
-        description: "Tum avukat kullanici hesaplarini (ad soyad, e-posta, sicil, aktif/pasif/onay durumu, paket, abonelik, token) ve yeni kayitlari ayiklanmis net liste halinde getirir."
+        description: "Tum avukat kullanici hesaplarini (ad soyad, e-posta, sicil, aktif/pasif/onay durumu, paket, abonelik, token) ve yeni kayitlari net liste halinde getirir."
       },
       {
         name: "ultrahukuk_get_status",
@@ -364,17 +396,14 @@ const ADMIN_TOOLS = [
         parameters: {
           type: "OBJECT",
           properties: {
-            path: {
-              type: "STRING",
-              description: "Okunacak /api/admin/... rotasi."
-            }
+            path: { type: "STRING", description: "Okunacak /api/admin/... rotasi." }
           },
           required: ["path"]
         }
       },
       {
         name: "ultrahukuk_request_lawyer_update",
-        description: "Bir avukat hesabini onaylamak (approve), aktif/pasif yapmak veya bilgilerini duzeltmek (status), token yuklemek (load_tokens) ya da silmek (delete) icin 4 haneli ONAY kodu olusturur. Once ultrahukuk_get_lawyers ile dogru lawyerId ve alan adlarini kontrol et.",
+        description: "Bir avukat hesabini onaylamak (approve), aktif/pasif yapmak veya bilgilerini duzeltmek (status), token yuklemek (load_tokens) ya da silmek (delete) icin 4 haneli ONAY kodu olusturur.",
         parameters: {
           type: "OBJECT",
           properties: {
@@ -393,13 +422,13 @@ const ADMIN_TOOLS = [
           type: "OBJECT",
           properties: {
             maintenanceMode: { type: "BOOLEAN", description: "Bakim modu acik/kapali." },
-            bannerMessage: { type: "STRING", description: "Duyuru bandi metni (temizlemek icin bos string)." }
+            bannerMessage: { type: "STRING", description: "Duyuru bandi metni." }
           }
         }
       },
       {
         name: "ultrahukuk_request_admin_action",
-        description: "Diger Ultrahukuk yazma/degisiklik admin rotalarini (POST/PUT/PATCH/DELETE) calistirmak icin 4 haneli ONAY kodu olusturur.",
+        description: "Diger Ultrahukuk yazma/degisiklik admin rotalarini (POST/PUT/PATCH/DELETE) calistirmak icin 4 haneli ONAY kodu olusturur (ornegin extend-subscription, reset-hardware, whitelist, payments/:id/verify).",
         parameters: {
           type: "OBJECT",
           properties: {
@@ -416,57 +445,78 @@ const ADMIN_TOOLS = [
 ];
 
 async function executeAdminTool(name, args, cleanPhone) {
-  if (name === "ultrahukuk_get_web_visitors") {
-    const res = await callUltrahukukAdmin("/api/bot-admin/exec", {
-      method: "POST",
-      body: { method: "GET", path: "/api/admin/ops-hub/visitor-analytics" },
-      actorPhone: cleanPhone
+  if (name === "ultrahukuk_diagnose_lawyer") {
+    const queryStr = String(args?.query || "").trim().toLowerCase();
+    const terms = queryStr.split(/[\s,|;:()]+/).map((t) => t.trim()).filter((t) => t.length >= 2);
+
+    const [usersRes, overviewRes, ledgerRes, geminiRes, auditRes, whitelistRes, telemetryRes] =
+      await Promise.all([
+        execAdminGet("/api/admin/users", cleanPhone),
+        execAdminGet("/api/admin/master-v41/overview", cleanPhone),
+        execAdminGet("/api/admin/lawyers/usage-and-cost-ledger", cleanPhone),
+        execAdminGet("/api/admin/gemini-usage", cleanPhone),
+        execAdminGet("/api/admin/audit-log", cleanPhone),
+        execAdminGet("/api/admin/whitelist", cleanPhone),
+        execAdminGet("/api/admin/system-telemetry", cleanPhone)
+      ]);
+
+    const users = toArray(usersRes?.data ?? usersRes).filter((u) => matchesQuery(u, terms)).map(sanitizeRecord);
+    const ov = overviewRes?.data ?? overviewRes ?? {};
+    const ovLawyers = toArray(ov.lawyers ?? ov.data?.lawyers).filter((l) => matchesQuery(l, terms)).map(sanitizeRecord);
+    const ledger = toArray(ledgerRes?.data ?? ledgerRes).filter((l) => matchesQuery(l, terms)).map(sanitizeRecord);
+    const geminiUsage = toArray(geminiRes?.data ?? geminiRes).filter((g) => matchesQuery(g, terms)).slice(0, 15);
+    const allAudit = toArray(auditRes?.data ?? auditRes);
+    const matchingAudit = allAudit.filter((a) => matchesQuery(a, terms)).slice(0, 15);
+    const recentErrors = allAudit
+      .filter((a) => /hata|error|fail|red|engell|401|403|429|500|503|limit|kota|expired/i.test(JSON.stringify(a)))
+      .slice(0, 10);
+    const whitelistMatch = toArray(whitelistRes?.data ?? whitelistRes).filter((w) => matchesQuery(w, terms));
+
+    return trimToolResult({
+      ok: true,
+      query: args?.query,
+      matchedUsers: users,
+      matchedOverviewLawyers: ovLawyers,
+      matchedLedger: ledger,
+      matchedWhitelist: whitelistMatch,
+      matchedGeminiUsage: geminiUsage,
+      matchedAuditLogs: matchingAudit,
+      recentSystemErrorLogs: recentErrors,
+      systemTelemetry: telemetryRes?.data ?? telemetryRes
     });
-    return trimToolResult(res);
   }
+
+  if (name === "ultrahukuk_get_web_visitors") {
+    return trimToolResult(await execAdminGet("/api/admin/ops-hub/visitor-analytics", cleanPhone));
+  }
+
   if (name === "ultrahukuk_get_lawyers") {
     const [overview, ledger, users] = await Promise.all([
-      callUltrahukukAdmin("/api/bot-admin/exec", {
-        method: "POST",
-        body: { method: "GET", path: "/api/admin/master-v41/overview" },
-        actorPhone: cleanPhone
-      }),
-      callUltrahukukAdmin("/api/bot-admin/exec", {
-        method: "POST",
-        body: { method: "GET", path: "/api/admin/lawyers/usage-and-cost-ledger" },
-        actorPhone: cleanPhone
-      }),
-      callUltrahukukAdmin("/api/bot-admin/exec", {
-        method: "POST",
-        body: { method: "GET", path: "/api/admin/users" },
-        actorPhone: cleanPhone
-      })
+      execAdminGet("/api/admin/master-v41/overview", cleanPhone),
+      execAdminGet("/api/admin/lawyers/usage-and-cost-ledger", cleanPhone),
+      execAdminGet("/api/admin/users", cleanPhone)
     ]);
-    const compact = extractCompactLawyers(
-      overview?.data ?? overview,
-      ledger?.data ?? ledger,
-      users?.data ?? users
+    return trimToolResult(
+      extractCompactLawyers(overview?.data ?? overview, ledger?.data ?? ledger, users?.data ?? users)
     );
-    return trimToolResult(compact);
   }
+
   if (name === "ultrahukuk_get_status") {
     return trimToolResult(await callUltrahukukAdmin("/api/bot-admin/status", { actorPhone: cleanPhone }));
   }
+
   if (name === "ultrahukuk_get_audit") {
     return trimToolResult(await callUltrahukukAdmin("/api/bot-admin/audit", { actorPhone: cleanPhone }));
   }
+
   if (name === "ultrahukuk_admin_read") {
     const targetPath = String(args?.path || "").trim();
     if (!targetPath.startsWith("/api/admin/")) {
       return { ok: false, error: "Rota /api/admin/ ile baslamalidir." };
     }
-    const res = await callUltrahukukAdmin("/api/bot-admin/exec", {
-      method: "POST",
-      body: { method: "GET", path: targetPath },
-      actorPhone: cleanPhone
-    });
-    return trimToolResult(res);
+    return trimToolResult(await execAdminGet(targetPath, cleanPhone));
   }
+
   if (name === "ultrahukuk_request_lawyer_update") {
     const lawyerId = encodeURIComponent(String(args?.lawyerId || "").trim());
     const action = String(args?.action || "").toLowerCase().trim();
@@ -517,6 +567,7 @@ async function executeAdminTool(name, args, cleanPhone) {
       instruction: `Kullaniciya '${summary}' islemini ozetle ve 5 dk icinde 'ONAY ${code}' (veya 'IPTAL') yazmasini iste.`
     };
   }
+
   if (name === "ultrahukuk_request_settings_update") {
     const changes = {};
     if (typeof args?.maintenanceMode === "boolean") changes.maintenanceMode = args.maintenanceMode;
@@ -540,6 +591,7 @@ async function executeAdminTool(name, args, cleanPhone) {
       instruction: `Kullaniciya degisikligi ozetle ve 5 dk icinde 'ONAY ${code}' (veya 'IPTAL') yazmasini iste.`
     };
   }
+
   if (name === "ultrahukuk_request_admin_action") {
     const method = String(args?.method || "").toUpperCase();
     const targetPath = String(args?.path || "").trim();
@@ -574,6 +626,7 @@ async function executeAdminTool(name, args, cleanPhone) {
       instruction: `Kullaniciya '${summary}' islemini ozetle ve 5 dk icinde 'ONAY ${code}' (veya 'IPTAL') yazmasini iste.`
     };
   }
+
   return { ok: false, error: `Bilinmeyen arac: ${name}` };
 }
 
@@ -609,7 +662,7 @@ async function askGemini(prompt, cleanPhone, mode) {
   const contents = [...history, { role: "user", parts: [{ text: prompt }] }];
 
   const systemText = enableTools
-    ? "Sen DİLEK'sin — Ultrahukuk uygulamasının tam yetkili yönetici asistanısın. Kısa, net, operasyonel Türkçe yanıt ver. Yanıtlarında asla teknik araç/fonksiyon adı yazma. Web takip/giriş sayıları için ultrahukuk_get_web_visitors; avukat hesapları, yeni kayıtlar ve aktif/pasif durumları için ultrahukuk_get_lawyers kullan ve gerçek avukat adlarını, e-posta/sicil ve durumlarını madde madde listele. Bir avukatı onaylamak, aktif/pasif yapmak veya düzeltmek için önce gerçek ID'yi bul, ardından ultrahukuk_request_lawyer_update ile 4 haneli ONAY kodu üretip özetle."
+    ? "Sen DİLEK'sin — Ultrahukuk uygulamasının tam yetkili yönetici asistanısın. Kısa, net, operasyonel Türkçe yanıt ver. Yanıtlarında asla teknik araç/fonksiyon adı yazma. Bir avukatın neden hata aldığı veya hesap detayı sorulursa ultrahukuk_diagnose_lawyer kullan; bulduğun gerçek verileri (abonelik tarihi, donanım kilidi, token/kota, beyaz liste, log kayıtları, sistem telemetrisi) somut şekilde raporla ve çözüm öner. Web takip için ultrahukuk_get_web_visitors; avukat listesi için ultrahukuk_get_lawyers kullan."
     : "Sen ALP'sin — kullanıcının kişisel WhatsApp asistanısın. Doğal, yardımsever ve öz Türkçe yanıt ver. Ultrahukuk yönetim komutları bu modda çalışmaz; kullanıcı Ultrahukuk işlemi isterse 'DİLEK' yazarak yönetim moduna geçebileceğini hatırlat.";
 
   const basePayload = {
@@ -620,30 +673,42 @@ async function askGemini(prompt, cleanPhone, mode) {
 
   let runningContents = [...contents];
 
-  for (let step = 0; step < 3; step++) {
+  for (let step = 0; step < 6; step++) {
     const data = await callGeminiApi({ ...basePayload, contents: runningContents });
     const parts = data?.candidates?.[0]?.content?.parts || [];
-    const fnCallPart = parts.find((p) => p.functionCall);
+    const fnCallParts = parts.filter((p) => p.functionCall);
 
-    if (!fnCallPart || !enableTools) {
+    if (fnCallParts.length === 0 || !enableTools) {
       const textPart = parts.find((p) => typeof p.text === "string");
       return textPart?.text || "Şu an yanıt üretemedim, lütfen tekrar deneyin.";
     }
 
-    const { name, args } = fnCallPart.functionCall;
-    const toolResult = await executeAdminTool(name, args || {}, cleanPhone);
+    const toolResponses = await Promise.all(
+      fnCallParts.map(async (p) => {
+        const { name, args } = p.functionCall;
+        const toolResult = await executeAdminTool(name, args || {}, cleanPhone);
+        return { functionResponse: { name, response: toolResult } };
+      })
+    );
 
     runningContents = [
       ...runningContents,
       { role: "model", parts },
-      {
-        role: "user",
-        parts: [{ functionResponse: { name, response: toolResult } }]
-      }
+      { role: "user", parts: toolResponses }
     ];
   }
 
-  return "İşlem tamamlandı.";
+  // Son guvenlik ozeti (arac cagrisi olmadan)
+  const finalData = await callGeminiApi({
+    contents: [
+      ...runningContents,
+      { role: "user", parts: [{ text: "Toplanan verilere gore kullaniciya net ve kisa Turkce ozet ver." }] }
+    ],
+    systemInstruction: { parts: [{ text: systemText }] }
+  });
+  const finalParts = finalData?.candidates?.[0]?.content?.parts || [];
+  const finalText = finalParts.find((p) => typeof p.text === "string")?.text;
+  return finalText || "Veriler toplandı ancak özet üretilemedi, lütfen tekrar deneyin.";
 }
 
 async function logToSheet(payload) {
