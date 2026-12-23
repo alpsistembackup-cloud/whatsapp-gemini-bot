@@ -24,8 +24,15 @@ const adminPhoneSet = new Set(
     .filter(Boolean)
 );
 
+// phone -> "alp" | "dilek"
+const activeModeByPhone = new Map();
+// `${phone}:${mode}` -> [{ role, parts }]
+const historyBySession = new Map();
+// phone -> { code, changes, expiresAt }
 const pendingActions = new Map();
+
 const PENDING_TTL_MS = 5 * 60 * 1000;
+const MAX_HISTORY_TURNS = 10;
 
 function isAdminPhone(phone) {
   const clean = String(phone || "").replace(/\D/g, "");
@@ -36,11 +43,41 @@ function isBridgeReady() {
   return Boolean(ULTRAHUKUK_API_BASE.trim() && ASISTAN_BOT_ADMIN_SECRET.trim());
 }
 
+function getMode(cleanPhone) {
+  if (!isAdminPhone(cleanPhone)) return "alp";
+  return activeModeByPhone.get(cleanPhone) || "alp";
+}
+
+function parseModeSwitch(text) {
+  const dilekMatch = text.match(/^d[iİıI]lek(?:$|[\s,:;-]+([\s\S]*))$/i);
+  if (dilekMatch) {
+    return { targetMode: "dilek", rest: (dilekMatch[1] || "").trim() };
+  }
+  const alpMatch = text.match(/^alp(?:$|[\s,:;-]+([\s\S]*))$/i);
+  if (alpMatch) {
+    return { targetMode: "alp", rest: (alpMatch[1] || "").trim() };
+  }
+  return null;
+}
+
+function getSessionHistory(cleanPhone, mode) {
+  return historyBySession.get(`${cleanPhone}:${mode}`) || [];
+}
+
+function appendSessionHistory(cleanPhone, mode, userText, modelText) {
+  const key = `${cleanPhone}:${mode}`;
+  const list = historyBySession.get(key) || [];
+  list.push({ role: "user", parts: [{ text: userText }] });
+  list.push({ role: "model", parts: [{ text: modelText }] });
+  historyBySession.set(key, list.slice(-MAX_HISTORY_TURNS * 2));
+}
+
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     model: GEMINI_MODEL,
-    adminBridge: isBridgeReady()
+    adminBridge: isBridgeReady(),
+    modes: ["dilek", "alp"]
   });
 });
 
@@ -84,24 +121,55 @@ app.post("/webhook", async (req, res) => {
     userText = message.text?.body?.trim();
     if (!userText) return;
 
+    const cleanPhone = String(from).replace(/\D/g, "");
     console.log("[GELEN]", from, userText);
 
     let replyText = "";
-    const cleanPhone = String(from).replace(/\D/g, "");
+    let effectivePrompt = userText;
+    let mode = getMode(cleanPhone);
 
-    if (isAdminPhone(cleanPhone)) {
-      const confirmationReply = await handlePendingConfirmation(cleanPhone, userText);
+    const switchReq = parseModeSwitch(userText);
+    if (switchReq) {
+      if (switchReq.targetMode === "dilek") {
+        if (!isAdminPhone(cleanPhone)) {
+          replyText = "Ultrahukuk yönetim (DİLEK) modu yalnızca yetkili yönetici numarasına açıktır.";
+        } else {
+          activeModeByPhone.set(cleanPhone, "dilek");
+          mode = "dilek";
+          if (!switchReq.rest) {
+            replyText =
+              "DİLEK (Ultrahukuk Yönetim) modu aktif. Ultrahukuk komutlarınızı yazabilirsiniz.\nKişisel asistana dönmek için 'ALP' yazın.";
+          } else {
+            effectivePrompt = switchReq.rest;
+          }
+        }
+      } else if (switchReq.targetMode === "alp") {
+        activeModeByPhone.set(cleanPhone, "alp");
+        pendingActions.delete(cleanPhone);
+        mode = "alp";
+        if (!switchReq.rest) {
+          replyText =
+            "ALP (Kişisel Asistan) moduna geçildi. Size nasıl yardımcı olabilirim?\nUltrahukuk yönetimi için 'DİLEK' yazabilirsiniz.";
+        } else {
+          effectivePrompt = switchReq.rest;
+        }
+      }
+    }
+
+    if (!replyText && mode === "dilek" && isAdminPhone(cleanPhone)) {
+      const confirmationReply = await handlePendingConfirmation(cleanPhone, effectivePrompt);
       if (confirmationReply) {
         replyText = confirmationReply;
       }
     }
 
     if (!replyText) {
-      replyText = await askGemini(userText, cleanPhone);
+      replyText = await askGemini(effectivePrompt, cleanPhone, mode);
+      appendSessionHistory(cleanPhone, mode, effectivePrompt, replyText);
     }
 
     await sendWhatsAppMessage(from, replyText);
-    console.log("[YANIT]", from, replyText);
+    console.log(`[YANIT:${mode.toUpperCase()}]`, from, replyText);
     await logToSheet({ from, userText, replyText, status: "Başarılı" });
   } catch (err) {
     console.error("[HATA] Mesaj islenemedi:", err.message);
@@ -146,7 +214,7 @@ async function handlePendingConfirmation(cleanPhone, userText) {
   const summary = Object.entries(result.applied || pending.changes)
     .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
     .join(", ");
-  return `Ultrahukuk ayarı güncellendi (${summary}).`;
+  return `[DİLEK] Ultrahukuk ayarı güncellendi (${summary}).`;
 }
 
 async function callUltrahukukAdmin(path, { method = "GET", body, actorPhone }) {
@@ -278,24 +346,19 @@ async function callGeminiApi(payload) {
   throw new Error(`Gemini API hatasi: ${lastStatus}`);
 }
 
-async function askGemini(prompt, cleanPhone) {
-  const enableTools = isAdminPhone(cleanPhone) && isBridgeReady();
-  const contents = [{ role: "user", parts: [{ text: prompt }] }];
+async function askGemini(prompt, cleanPhone, mode) {
+  const enableTools = mode === "dilek" && isAdminPhone(cleanPhone) && isBridgeReady();
+  const history = getSessionHistory(cleanPhone, mode);
+  const contents = [...history, { role: "user", parts: [{ text: prompt }] }];
+
+  const systemText = enableTools
+    ? "Sen DİLEK'sin — Ultrahukuk uygulamasının yetkili yönetici asistanısın. Kısa, net ve operasyonel Türkçe yanıt ver. Ultrahukuk durumu, ayarları, denetim kaydı veya değişiklik taleplerinde mutlaka ilgili aracı çağır. Yazma işlemlerinde aracın ürettiği 4 haneli ONAY kodunu ve yapılacak değişikliği açıkça yaz."
+    : "Sen ALP'sin — kullanıcının kişisel WhatsApp asistanısın. Doğal, yardımsever ve öz Türkçe yanıt ver. Ultrahukuk yönetim komutları bu modda çalışmaz; kullanıcı Ultrahukuk işlemi isterse 'DİLEK' yazarak yönetim moduna geçebileceğini hatırlat.";
 
   const basePayload = {
     contents,
-    ...(enableTools
-      ? {
-          systemInstruction: {
-            parts: [
-              {
-                text: "Sen Asistan'sin. Yetkili yoneticiyle WhatsApp uzerinden konusuyorsun. Ultrahukuk durumu, ayarlari, denetim kaydi veya ayar degisikligi istendiginde ilgili araci kullan. Yazma islemlerinde arac sana bir ONAY kodu verecektir; bu kodu ve yapilacak degisikligi kullaniciya net sekilde bildir."
-              }
-            ]
-          },
-          tools: ADMIN_TOOLS
-        }
-      : {})
+    systemInstruction: { parts: [{ text: systemText }] },
+    ...(enableTools ? { tools: ADMIN_TOOLS } : {})
   };
 
   const firstData = await callGeminiApi(basePayload);
@@ -304,7 +367,7 @@ async function askGemini(prompt, cleanPhone) {
 
   if (!fnCallPart || !enableTools) {
     const textPart = firstParts.find((p) => typeof p.text === "string");
-    return textPart?.text || "Su an yanit uretemedim, lutfen tekrar deneyin.";
+    return textPart?.text || "Şu an yanıt üretemedim, lütfen tekrar deneyin.";
   }
 
   const { name, args } = fnCallPart.functionCall;
@@ -331,7 +394,7 @@ async function askGemini(prompt, cleanPhone) {
 
   const secondParts = secondData?.candidates?.[0]?.content?.parts || [];
   const finalText = secondParts.find((p) => typeof p.text === "string")?.text;
-  return finalText || "Islem tamamlandi.";
+  return finalText || "İşlem tamamlandı.";
 }
 
 async function logToSheet(payload) {
