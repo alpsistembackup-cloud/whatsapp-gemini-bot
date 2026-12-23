@@ -6,6 +6,7 @@
     "start": "node server.js"
   },
   "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
     "dotenv": "^16.4.5",
     "express": "^4.21.0"
   }

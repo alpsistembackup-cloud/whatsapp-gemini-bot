@@ -9,6 +9,9 @@ const {
   PORT = 3000,
   GEMINI_API_KEY,
   GEMINI_MODEL = "gemini-3.5-flash-lite",
+  GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts",
+  GEMINI_TTS_VOICE_DILEK = "Aoede",
+  GEMINI_TTS_VOICE_ALP = "Puck",
   WHATSAPP_TOKEN,
   WHATSAPP_PHONE_NUMBER_ID,
   WHATSAPP_VERIFY_TOKEN,
@@ -228,7 +231,7 @@ app.get("/health", (_req, res) => {
     adminBridge: isBridgeReady(),
     modes: ["dilek", "alp"],
     fullAdminExec: true,
-    capabilities: ["lawyers-compact", "lawyer-diagnostics", "visitor-analytics", "full-admin", "4digit-confirm", "unified-4state-status"]
+    capabilities: ["lawyers-compact", "lawyer-diagnostics", "visitor-analytics", "full-admin", "4digit-confirm", "unified-4state-status", "voice-in-out"]
   });
 });
 
@@ -266,11 +269,25 @@ app.post("/webhook", async (req, res) => {
   let userText = "";
   try {
     const message = req.body?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
-    if (!message || message.type !== "text") return;
+    if (!message || (message.type !== "text" && message.type !== "audio")) return;
 
     from = message.from;
-    userText = message.text?.body?.trim();
-    if (!userText) return;
+    const isVoiceInput = message.type === "audio";
+
+    if (isVoiceInput) {
+      const mediaId = message.audio?.id;
+      if (!mediaId) return;
+      const { buffer, mimeType } = await downloadWhatsAppMedia(mediaId);
+      userText = await transcribeAudioWithGemini(buffer, mimeType);
+      if (!userText) {
+        await sendWhatsAppMessage(from, "Ses kaydınızı anlayamadım, lütfen tekrar gönderir misiniz?");
+        return;
+      }
+      console.log("[SES->METIN]", from, userText);
+    } else {
+      userText = message.text?.body?.trim();
+      if (!userText) return;
+    }
 
     const cleanPhone = String(from).replace(/\D/g, "");
     console.log("[GELEN]", from, userText);
@@ -320,8 +337,28 @@ app.post("/webhook", async (req, res) => {
     }
 
     await sendWhatsAppMessage(from, replyText);
+
+    const wantsVoiceReply =
+      isVoiceInput || /\bsesli\s+(yan[ıi]tla|oku|s[öo]yle|anlat|cevapla)\b/i.test(userText);
+    if (wantsVoiceReply) {
+      try {
+        const mp3Buf = await synthesizeSpeechMp3(replyText, mode);
+        if (mp3Buf && mp3Buf.length > 0) {
+          await sendWhatsAppAudio(from, mp3Buf);
+          console.log(`[SESLI-YANIT:${mode.toUpperCase()}]`, from, `${mp3Buf.length} byte`);
+        }
+      } catch (ttsErr) {
+        console.error("[UYARI] Sesli yanit gonderilemedi (metin iletildi):", ttsErr.message);
+      }
+    }
+
     console.log(`[YANIT:${mode.toUpperCase()}]`, from, replyText);
-    await logToSheet({ from, userText, replyText, status: "Başarılı" });
+    await logToSheet({
+      from,
+      userText: isVoiceInput ? `[SES] ${userText}` : userText,
+      replyText,
+      status: "Başarılı"
+    });
   } catch (err) {
     console.error("[HATA] Mesaj islenemedi:", err.message);
     if (from || userText) {
@@ -339,16 +376,17 @@ async function handlePendingConfirmation(cleanPhone, userText) {
     return "Bekleyen yönetim işleminin süresi doldu (5 dk). İşlemi tekrar talep edebilirsiniz.";
   }
 
-  if (/^(iptal|İPTAL|cancel)$/i.test(userText)) {
+  if (/^(iptal|İPTAL|cancel)[.,!?\s]*$/i.test(userText.trim())) {
     pendingActions.delete(cleanPhone);
     return "Bekleyen Ultrahukuk yönetim işlemi iptal edildi.";
   }
 
-  const cleanedConfirm = userText.replace(/[*_`~]/g, "").trim();
-  const match = cleanedConfirm.match(/^(?:onay\s*[:,-]?\s*)?(\d{4})$/i);
+  const cleanedConfirm = userText.replace(/[*_`~.,!?]/g, "").trim();
+  const match = cleanedConfirm.match(/^(?:onay\s*[:,-]?\s*)?(\d\s*\d\s*\d\s*\d)$/i);
   if (!match) return null;
 
-  if (match[1] !== pending.code) {
+  const normalizedCode = match[1].replace(/\s+/g, "");
+  if (normalizedCode !== pending.code) {
     return `Onay kodu eşleşmedi. İşlemi tamamlamak için sadece ${pending.code} yazın veya 'IPTAL' gönderin.`;
   }
 
@@ -809,6 +847,166 @@ async function sendWhatsAppMessage(to, body) {
   if (!response.ok) {
     const errText = await response.text();
     throw new Error(`WhatsApp API hatasi: ${response.status} - ${errText}`);
+  }
+}
+
+async function downloadWhatsAppMedia(mediaId) {
+  const metaRes = await fetch(`https://graph.facebook.com/v21.0/${encodeURIComponent(mediaId)}`, {
+    headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` }
+  });
+  if (!metaRes.ok) {
+    throw new Error(`WhatsApp medya bilgisi alinamadi: ${metaRes.status}`);
+  }
+  const meta = await metaRes.json();
+  if (!meta?.url) throw new Error("WhatsApp medya URL bos.");
+
+  const fileRes = await fetch(meta.url, {
+    headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` }
+  });
+  if (!fileRes.ok) {
+    throw new Error(`WhatsApp medya indirilemedi: ${fileRes.status}`);
+  }
+  const arrayBuf = await fileRes.arrayBuffer();
+  const mimeType = String(meta.mime_type || "audio/ogg").split(";")[0].trim();
+  return { buffer: Buffer.from(arrayBuf), mimeType };
+}
+
+async function transcribeAudioWithGemini(buffer, mimeType) {
+  const data = await callGeminiApi({
+    contents: [
+      {
+        role: "user",
+        parts: [
+          {
+            inlineData: {
+              mimeType: mimeType || "audio/ogg",
+              data: buffer.toString("base64")
+            }
+          },
+          {
+            text: "Bu ses kaydini birebir Turkce metne cevir. Sadece konusulan metni yaz, ekstra aciklama ekleme. 4 haneli onay kodlarini rakam olarak yaz (ornek: 9992)."
+          }
+        ]
+      }
+    ]
+  });
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const text = parts.find((p) => typeof p.text === "string")?.text || "";
+  return text.trim();
+}
+
+function cleanTextForSpeech(text) {
+  return String(text || "")
+    .replace(/https?:\/\/\S+/g, "bağlantı")
+    .replace(/[*_`~#]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 650);
+}
+
+async function pcmToMp3(pcmBuffer, sampleRate = 24000) {
+  const lameMod = await import("@breezystack/lamejs");
+  const Mp3Encoder = lameMod.Mp3Encoder || lameMod.default?.Mp3Encoder;
+  if (!Mp3Encoder) throw new Error("Mp3Encoder yuklenemedi.");
+
+  const aligned = Buffer.from(pcmBuffer);
+  const sampleCount = Math.floor(aligned.byteLength / 2);
+  const samples = new Int16Array(aligned.buffer, aligned.byteOffset, sampleCount);
+
+  const encoder = new Mp3Encoder(1, sampleRate, 64);
+  const chunks = [];
+  const blockSize = 1152;
+
+  for (let i = 0; i < samples.length; i += blockSize) {
+    const slice = samples.subarray(i, i + blockSize);
+    const mp3buf = encoder.encodeBuffer(slice);
+    if (mp3buf.length > 0) chunks.push(Buffer.from(mp3buf));
+  }
+  const endBuf = encoder.flush();
+  if (endBuf.length > 0) chunks.push(Buffer.from(endBuf));
+  return Buffer.concat(chunks);
+}
+
+async function synthesizeSpeechMp3(replyText, mode) {
+  const spoken = cleanTextForSpeech(replyText);
+  if (!spoken) return null;
+
+  const voiceName = mode === "dilek" ? GEMINI_TTS_VOICE_DILEK : GEMINI_TTS_VOICE_ALP;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_TTS_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      contents: [{ role: "user", parts: [{ text: `Doğal, net ve profesyonel Türkçe ile oku: ${spoken}` }] }],
+      generationConfig: {
+        responseModalities: ["AUDIO"],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName }
+          }
+        }
+      }
+    })
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Gemini TTS hatasi: ${res.status} - ${errText.slice(0, 200)}`);
+  }
+
+  const data = await res.json();
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const audioPart = parts.find((p) => p.inlineData?.data);
+  if (!audioPart?.inlineData?.data) {
+    throw new Error("Gemini TTS ses verisi dondurmedi.");
+  }
+
+  const rawBuf = Buffer.from(audioPart.inlineData.data, "base64");
+  const mime = String(audioPart.inlineData.mimeType || "audio/L16;rate=24000");
+  if (/audio\/mpeg/i.test(mime)) return rawBuf;
+
+  const rateMatch = mime.match(/rate=(\d+)/i);
+  const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+  return await pcmToMp3(rawBuf, sampleRate);
+}
+
+async function sendWhatsAppAudio(to, mp3Buffer) {
+  const form = new FormData();
+  form.append("messaging_product", "whatsapp");
+  form.append("type", "audio/mpeg");
+  form.append("file", new Blob([mp3Buffer], { type: "audio/mpeg" }), "yanit.mp3");
+
+  const uploadUrl = `https://graph.facebook.com/v21.0/${WHATSAPP_PHONE_NUMBER_ID}/media`;
+  const uploadRes = await fetch(uploadUrl, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` },
+    body: form
+  });
+  if (!uploadRes.ok) {
+    const errText = await uploadRes.text();
+    throw new Error(`WhatsApp medya yukleme hatasi: ${uploadRes.status} - ${errText}`);
+  }
+  const uploadData = await uploadRes.json();
+  if (!uploadData?.id) throw new Error("WhatsApp medya ID alinamadi.");
+
+  const msgUrl = `https://graph.facebook.com/v21.0/${WHATSAPP_PHONE_NUMBER_ID}/messages`;
+  const msgRes = await fetch(msgUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${WHATSAPP_TOKEN}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      messaging_product: "whatsapp",
+      to,
+      type: "audio",
+      audio: { id: uploadData.id }
+    })
+  });
+  if (!msgRes.ok) {
+    const errText = await msgRes.text();
+    throw new Error(`WhatsApp ses gonderme hatasi: ${msgRes.status} - ${errText}`);
   }
 }
 
