@@ -1032,65 +1032,31 @@ app.get("/api/livekit/dilek-overview", async (req, res) => {
       return res.status(401).json({ ok: false, error: "Unauthorized" });
     }
 
-    const [lawyersRes, statusRes] = await Promise.allSettled([
-      execAdminGet("/api/admin/lawyers", "livekit-voice"),
+    const [ovRes, ledRes, usrRes, stRes] = await Promise.allSettled([
+      execAdminGet("/api/admin/master-v41/overview", "livekit-voice"),
+      execAdminGet("/api/admin/lawyers/usage-and-cost-ledger", "livekit-voice"),
+      execAdminGet("/api/admin/users", "livekit-voice"),
       callUltrahukukAdmin("/api/bot-admin/status", { actorPhone: "livekit-voice" }),
     ]);
 
-    const rawLawyers =
-      lawyersRes.status === "fulfilled"
-        ? (Array.isArray(lawyersRes.value?.lawyers)
-            ? lawyersRes.value.lawyers
-            : Array.isArray(lawyersRes.value?.data?.lawyers)
-              ? lawyersRes.value.data.lawyers
-              : Array.isArray(lawyersRes.value?.data)
-                ? lawyersRes.value.data
-                : Array.isArray(lawyersRes.value)
-                  ? lawyersRes.value
-                  : [])
-        : [];
+    const overview = ovRes.status === "fulfilled" ? (ovRes.value?.data ?? ovRes.value) : null;
+    const ledger = ledRes.status === "fulfilled" ? (ledRes.value?.data ?? ledRes.value) : null;
+    const users = usrRes.status === "fulfilled" ? (usrRes.value?.data ?? usrRes.value) : null;
 
-    const counts = { aktif: 0, onayBekliyor: 0, pasifeAlinmis: 0, kotasiBitmis: 0, toplam: rawLawyers.length };
-    const summaryList = rawLawyers.map((u) => {
-      let bucket = "aktif";
-      if (typeof classifyAccount === "function") {
-        const c = classifyAccount(u);
-        const key = String(c?.key || c?.status || c || "").toLowerCase();
-        if (key.includes("pending") || key.includes("onay")) bucket = "onayBekliyor";
-        else if (key.includes("passive") || key.includes("pasif") || key.includes("suspend") || key.includes("reject")) bucket = "pasifeAlinmis";
-        else if (key.includes("quota") || key.includes("kota") || key.includes("exhaust")) bucket = "kotasiBitmis";
-        else bucket = "aktif";
-      } else {
-        const st = String(u?.status || u?.accountStatus || "").toUpperCase();
-        const ap = String(u?.approvalStatus || "").toUpperCase();
-        const remTok = Number(u?.remainingTokens ?? u?.tokenBalance ?? 1);
-        const remDays = Number(u?.daysRemaining ?? 1);
-        if (ap === "PENDING" || st === "PENDING") bucket = "onayBekliyor";
-        else if (st === "SUSPENDED" || st === "PASSIVE" || st === "INACTIVE" || ap === "REJECTED") bucket = "pasifeAlinmis";
-        else if (remTok <= 0 || remDays <= 0) bucket = "kotasiBitmis";
-        else bucket = "aktif";
-      }
-      counts[bucket] += 1;
-      return {
-        adSoyad: u?.fullName || u?.name || u?.email || "Bilinmiyor",
-        durum: bucket,
-        paket: u?.planName || u?.subscriptionTier || u?.plan || "-",
-        kalanGun: u?.daysRemaining ?? null,
-        kalanToken: u?.remainingTokens ?? null,
-      };
-    });
+    const compact = extractCompactLawyers(overview, ledger, users);
 
     return res.json({
       ok: true,
       kaynak: "Ultra Hukuk Canli Veritabani",
       guncellemeZamani: new Date().toISOString(),
-      kullaniciOzet: counts,
-      avukatlar: summaryList,
-      sistemDurumu: statusRes.status === "fulfilled" ? statusRes.value : { ok: false },
+      hesapOzeti: compact,
+      sistemDurumu: stRes.status === "fulfilled" ? stRes.value : { ok: false },
     });
   } catch (err) {
     console.error("[LIVEKIT-TOOL] Hata:", err?.message || err);
     return res.status(500).json({ ok: false, error: "Veri alinamadi" });
+  }
+});
   }
 });
 
