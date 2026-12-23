@@ -164,7 +164,7 @@ app.get("/health", (_req, res) => {
     adminBridge: isBridgeReady(),
     modes: ["dilek", "alp"],
     fullAdminExec: true,
-    capabilities: ["lawyers-compact", "lawyer-diagnostics", "visitor-analytics", "full-admin"]
+    capabilities: ["lawyers-compact", "lawyer-diagnostics", "visitor-analytics", "full-admin", "4digit-confirm"]
   });
 });
 
@@ -280,11 +280,12 @@ async function handlePendingConfirmation(cleanPhone, userText) {
     return "Bekleyen Ultrahukuk yönetim işlemi iptal edildi.";
   }
 
-  const match = userText.match(/^onay\s+(\d{4})$/i);
+  const cleanedConfirm = userText.replace(/[*_`~]/g, "").trim();
+  const match = cleanedConfirm.match(/^(?:onay\s*[:,-]?\s*)?(\d{4})$/i);
   if (!match) return null;
 
   if (match[1] !== pending.code) {
-    return `Onay kodu eşleşmedi. İşlemi tamamlamak için 'ONAY ${pending.code}' yazın veya 'IPTAL' gönderin.`;
+    return `Onay kodu eşleşmedi. İşlemi tamamlamak için sadece ${pending.code} yazın veya 'IPTAL' gönderin.`;
   }
 
   pendingActions.delete(cleanPhone);
@@ -564,7 +565,7 @@ async function executeAdminTool(name, args, cleanPhone) {
       confirmationRequired: true,
       confirmationCode: code,
       summary,
-      instruction: `Kullaniciya '${summary}' islemini ozetle ve 5 dk icinde 'ONAY ${code}' (veya 'IPTAL') yazmasini iste.`
+      instruction: `Kullaniciya '${summary}' islemini ozetle ve 5 dk icinde sadece 4 haneli kodu (${code}) yazmasini (iptal icin IPTAL) iste. Yildiz veya ONAY kelimesi zorunlu degil.`
     };
   }
 
@@ -588,7 +589,7 @@ async function executeAdminTool(name, args, cleanPhone) {
       confirmationRequired: true,
       confirmationCode: code,
       pendingChanges: changes,
-      instruction: `Kullaniciya degisikligi ozetle ve 5 dk icinde 'ONAY ${code}' (veya 'IPTAL') yazmasini iste.`
+      instruction: `Kullaniciya degisikligi ozetle ve 5 dk icinde sadece 4 haneli kodu (${code}) yazmasini (iptal icin IPTAL) iste. Yildiz veya ONAY kelimesi zorunlu degil.`
     };
   }
 
@@ -623,7 +624,7 @@ async function executeAdminTool(name, args, cleanPhone) {
       confirmationRequired: true,
       confirmationCode: code,
       summary,
-      instruction: `Kullaniciya '${summary}' islemini ozetle ve 5 dk icinde 'ONAY ${code}' (veya 'IPTAL') yazmasini iste.`
+      instruction: `Kullaniciya '${summary}' islemini ozetle ve 5 dk icinde sadece 4 haneli kodu (${code}) yazmasini (iptal icin IPTAL) iste. Yildiz veya ONAY kelimesi zorunlu degil.`
     };
   }
 
