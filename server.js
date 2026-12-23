@@ -1074,7 +1074,7 @@ async function handleWhatsAppCallWebhook(value) {
           sdp: { type: "offer", sdp: call.session.sdp },
           participantIdentity: `wa-${fromDigits}`,
           participantName: callerName,
-          roomName: `wa-call-${String(callId).slice(-12)}`,
+          roomName: `wa-call-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         };
         if (lkAgent) {
           opts.agents = [new RoomAgentDispatch({ agentName: lkAgent })];
