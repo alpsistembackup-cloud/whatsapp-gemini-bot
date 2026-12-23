@@ -1057,8 +1057,6 @@ app.get("/api/livekit/dilek-overview", async (req, res) => {
     return res.status(500).json({ ok: false, error: "Veri alinamadi" });
   }
 });
-  }
-});
 
 app.listen(PORT, () => {
   console.log(`[READY] WhatsApp-Gemini Webhook portu: ${PORT}`);
