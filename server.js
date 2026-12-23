@@ -1022,6 +1022,78 @@ async function sendWhatsAppAudio(to, mp3Buffer) {
   }
 }
 
+
+// === LIVEKIT VOICE AGENT READ-ONLY OVERVIEW TOOL (AUTO-ADDED) ===
+app.get("/api/livekit/dilek-overview", async (req, res) => {
+  try {
+    const provided = String(req.headers["x-bot-admin-secret"] || "").trim();
+    const expected = String(typeof ASISTAN_BOT_ADMIN_SECRET !== "undefined" ? ASISTAN_BOT_ADMIN_SECRET : (process.env.ASISTAN_BOT_ADMIN_SECRET || "")).trim();
+    if (!expected || !provided || provided !== expected) {
+      return res.status(401).json({ ok: false, error: "Unauthorized" });
+    }
+
+    const [lawyersRes, statusRes] = await Promise.allSettled([
+      execAdminGet("/api/admin/lawyers", "livekit-voice"),
+      callUltrahukukAdmin("/api/bot-admin/status", { actorPhone: "livekit-voice" }),
+    ]);
+
+    const rawLawyers =
+      lawyersRes.status === "fulfilled"
+        ? (Array.isArray(lawyersRes.value?.lawyers)
+            ? lawyersRes.value.lawyers
+            : Array.isArray(lawyersRes.value?.data?.lawyers)
+              ? lawyersRes.value.data.lawyers
+              : Array.isArray(lawyersRes.value?.data)
+                ? lawyersRes.value.data
+                : Array.isArray(lawyersRes.value)
+                  ? lawyersRes.value
+                  : [])
+        : [];
+
+    const counts = { aktif: 0, onayBekliyor: 0, pasifeAlinmis: 0, kotasiBitmis: 0, toplam: rawLawyers.length };
+    const summaryList = rawLawyers.map((u) => {
+      let bucket = "aktif";
+      if (typeof classifyAccount === "function") {
+        const c = classifyAccount(u);
+        const key = String(c?.key || c?.status || c || "").toLowerCase();
+        if (key.includes("pending") || key.includes("onay")) bucket = "onayBekliyor";
+        else if (key.includes("passive") || key.includes("pasif") || key.includes("suspend") || key.includes("reject")) bucket = "pasifeAlinmis";
+        else if (key.includes("quota") || key.includes("kota") || key.includes("exhaust")) bucket = "kotasiBitmis";
+        else bucket = "aktif";
+      } else {
+        const st = String(u?.status || u?.accountStatus || "").toUpperCase();
+        const ap = String(u?.approvalStatus || "").toUpperCase();
+        const remTok = Number(u?.remainingTokens ?? u?.tokenBalance ?? 1);
+        const remDays = Number(u?.daysRemaining ?? 1);
+        if (ap === "PENDING" || st === "PENDING") bucket = "onayBekliyor";
+        else if (st === "SUSPENDED" || st === "PASSIVE" || st === "INACTIVE" || ap === "REJECTED") bucket = "pasifeAlinmis";
+        else if (remTok <= 0 || remDays <= 0) bucket = "kotasiBitmis";
+        else bucket = "aktif";
+      }
+      counts[bucket] += 1;
+      return {
+        adSoyad: u?.fullName || u?.name || u?.email || "Bilinmiyor",
+        durum: bucket,
+        paket: u?.planName || u?.subscriptionTier || u?.plan || "-",
+        kalanGun: u?.daysRemaining ?? null,
+        kalanToken: u?.remainingTokens ?? null,
+      };
+    });
+
+    return res.json({
+      ok: true,
+      kaynak: "Ultra Hukuk Canli Veritabani",
+      guncellemeZamani: new Date().toISOString(),
+      kullaniciOzet: counts,
+      avukatlar: summaryList,
+      sistemDurumu: statusRes.status === "fulfilled" ? statusRes.value : { ok: false },
+    });
+  } catch (err) {
+    console.error("[LIVEKIT-TOOL] Hata:", err?.message || err);
+    return res.status(500).json({ ok: false, error: "Veri alinamadi" });
+  }
+});
+
 app.listen(PORT, () => {
   console.log(`[READY] WhatsApp-Gemini Webhook portu: ${PORT}`);
 });
