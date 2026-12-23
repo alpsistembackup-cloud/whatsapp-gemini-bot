@@ -24,11 +24,8 @@ const adminPhoneSet = new Set(
     .filter(Boolean)
 );
 
-// phone -> "alp" | "dilek"
 const activeModeByPhone = new Map();
-// `${phone}:${mode}` -> [{ role, parts }]
 const historyBySession = new Map();
-// phone -> { code, changes, expiresAt }
 const pendingActions = new Map();
 
 const PENDING_TTL_MS = 5 * 60 * 1000;
@@ -72,12 +69,24 @@ function appendSessionHistory(cleanPhone, mode, userText, modelText) {
   historyBySession.set(key, list.slice(-MAX_HISTORY_TURNS * 2));
 }
 
+function trimToolResult(result) {
+  const raw = JSON.stringify(result);
+  if (raw.length <= 12000) return result;
+  return {
+    ok: result?.ok ?? true,
+    truncated: true,
+    note: "Yanit cok buyuk oldugu icin kisaltildi.",
+    preview: raw.slice(0, 11500)
+  };
+}
+
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     model: GEMINI_MODEL,
     adminBridge: isBridgeReady(),
-    modes: ["dilek", "alp"]
+    modes: ["dilek", "alp"],
+    fullAdminExec: true
   });
 });
 
@@ -138,7 +147,7 @@ app.post("/webhook", async (req, res) => {
           mode = "dilek";
           if (!switchReq.rest) {
             replyText =
-              "DİLEK (Ultrahukuk Yönetim) modu aktif. Ultrahukuk komutlarınızı yazabilirsiniz.\nKişisel asistana dönmek için 'ALP' yazın.";
+              "DİLEK (Ultrahukuk Tam Yönetim) modu aktif. Tüm admin yetkileriyle komutlarınızı bekliyorum.\nKişisel asistana dönmek için 'ALP' yazın.";
           } else {
             effectivePrompt = switchReq.rest;
           }
@@ -201,20 +210,36 @@ async function handlePendingConfirmation(cleanPhone, userText) {
   }
 
   pendingActions.delete(cleanPhone);
-  const result = await callUltrahukukAdmin("/api/bot-admin/settings", {
-    method: "POST",
-    body: pending.changes,
-    actorPhone: cleanPhone
-  });
 
-  if (!result.ok) {
-    return `Ultrahukuk ayarı güncellenemedi: ${result.error || "Bilinmeyen hata"}`;
+  if (pending.kind === "settings") {
+    const result = await callUltrahukukAdmin("/api/bot-admin/settings", {
+      method: "POST",
+      body: pending.payload,
+      actorPhone: cleanPhone
+    });
+    if (!result.ok) {
+      return `[DİLEK] Ayar güncellenemedi: ${result.error || "Bilinmeyen hata"}`;
+    }
+    const summary = Object.entries(result.applied || pending.payload)
+      .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
+      .join(", ");
+    return `[DİLEK] Ultrahukuk ayarı güncellendi (${summary}).`;
   }
 
-  const summary = Object.entries(result.applied || pending.changes)
-    .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
-    .join(", ");
-  return `[DİLEK] Ultrahukuk ayarı güncellendi (${summary}).`;
+  if (pending.kind === "exec") {
+    const result = await callUltrahukukAdmin("/api/bot-admin/exec", {
+      method: "POST",
+      body: pending.payload,
+      actorPhone: cleanPhone
+    });
+    if (!result.ok) {
+      return `[DİLEK] İşlem başarısız (${pending.summary}): ${result.error || JSON.stringify(result.data || result).slice(0, 300)}`;
+    }
+    const detail = JSON.stringify(result.data ?? result).slice(0, 800);
+    return `[DİLEK] İşlem tamamlandı (${pending.summary}).\nSonuç: ${detail}`;
+  }
+
+  return null;
 }
 
 async function callUltrahukukAdmin(path, { method = "GET", body, actorPhone }) {
@@ -254,28 +279,58 @@ const ADMIN_TOOLS = [
         description: "Ultrahukuk sunucusunun anlik calisma durumunu, uptime, bellek, bakim modu ve duyuru bandini getirir."
       },
       {
-        name: "ultrahukuk_get_settings",
-        description: "Ultrahukuk bakim modu ve duyuru bandi ayarlarini okur."
-      },
-      {
         name: "ultrahukuk_get_audit",
-        description: "Ultrahukuk bot-admin uzerinden yapilan son yonetim degisikliklerinin denetim kaydini (audit log) getirir."
+        description: "Bot uzerinden yapilan son yonetim degisikliklerinin denetim kaydini getirir."
       },
       {
-        name: "ultrahukuk_request_settings_update",
-        description: "Ultrahukuk bakim modunu (maintenanceMode) veya duyuru bandini (bannerMessage) degistirmek icin 4 haneli ONAY kodu olusturur. Degisikligi hemen uygulamaz.",
+        name: "ultrahukuk_admin_read",
+        description: "Ultrahukuk admin GET rotalarini okur. Ornekler: /api/admin/users, /api/admin/system-telemetry, /api/admin/gemini-usage, /api/admin/agent-status, /api/admin/feature-flags, /api/admin/whitelist, /api/admin/data-breach-incidents, /api/admin/audit-log, /api/admin/release-readiness, /api/admin/health.",
         parameters: {
           type: "OBJECT",
           properties: {
-            maintenanceMode: {
-              type: "BOOLEAN",
-              description: "Bakim modu acik (true) veya kapali (false)."
-            },
-            bannerMessage: {
+            path: {
               type: "STRING",
-              description: "Uygulama ust duyuru bandi metni (temizlemek icin bos string)."
+              description: "Okunacak /api/admin/... rotasi (ornegin /api/admin/users)."
             }
+          },
+          required: ["path"]
+        }
+      },
+      {
+        name: "ultrahukuk_request_settings_update",
+        description: "Bakim modunu (maintenanceMode) veya duyuru bandini (bannerMessage) degistirmek icin 4 haneli ONAY kodu olusturur.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            maintenanceMode: { type: "BOOLEAN", description: "Bakim modu acik/kapali." },
+            bannerMessage: { type: "STRING", description: "Duyuru bandi metni (temizlemek icin bos string)." }
           }
+        }
+      },
+      {
+        name: "ultrahukuk_request_admin_action",
+        description: "Ultrahukuk uzerinde yazma/degisiklik yapan herhangi bir admin rotasini (POST/PUT/PATCH/DELETE) calistirmak icin 4 haneli ONAY kodu olusturur. Ornek rotalar: POST /api/admin/extend-subscription, POST /api/admin/reset-hardware, POST /api/admin/whitelist, DELETE /api/admin/whitelist/:id, POST /api/admin/data-breach-incidents, PUT /api/admin/data-breach-incidents/:id/mark-reported, POST /api/admin/reissue-download/:userId.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            method: {
+              type: "STRING",
+              description: "HTTP metodu: POST, PUT, PATCH veya DELETE."
+            },
+            path: {
+              type: "STRING",
+              description: "Hedef /api/admin/... rotasi."
+            },
+            bodyJson: {
+              type: "STRING",
+              description: "Opsiyonel JSON govdesi (ornegin {\"userId\":\"...\",\"days\":30})."
+            },
+            summary: {
+              type: "STRING",
+              description: "Kullaniciya gosterilecek kisa Turkce islem ozeti."
+            }
+          },
+          required: ["method", "path", "summary"]
         }
       }
     ]
@@ -284,29 +339,36 @@ const ADMIN_TOOLS = [
 
 async function executeAdminTool(name, args, cleanPhone) {
   if (name === "ultrahukuk_get_status") {
-    return await callUltrahukukAdmin("/api/bot-admin/status", { actorPhone: cleanPhone });
-  }
-  if (name === "ultrahukuk_get_settings") {
-    return await callUltrahukukAdmin("/api/bot-admin/settings", { actorPhone: cleanPhone });
+    return trimToolResult(await callUltrahukukAdmin("/api/bot-admin/status", { actorPhone: cleanPhone }));
   }
   if (name === "ultrahukuk_get_audit") {
-    return await callUltrahukukAdmin("/api/bot-admin/audit", { actorPhone: cleanPhone });
+    return trimToolResult(await callUltrahukukAdmin("/api/bot-admin/audit", { actorPhone: cleanPhone }));
+  }
+  if (name === "ultrahukuk_admin_read") {
+    const targetPath = String(args?.path || "").trim();
+    if (!targetPath.startsWith("/api/admin/")) {
+      return { ok: false, error: "Rota /api/admin/ ile baslamalidir." };
+    }
+    const res = await callUltrahukukAdmin("/api/bot-admin/exec", {
+      method: "POST",
+      body: { method: "GET", path: targetPath },
+      actorPhone: cleanPhone
+    });
+    return trimToolResult(res);
   }
   if (name === "ultrahukuk_request_settings_update") {
     const changes = {};
-    if (typeof args?.maintenanceMode === "boolean") {
-      changes.maintenanceMode = args.maintenanceMode;
-    }
-    if (typeof args?.bannerMessage === "string") {
-      changes.bannerMessage = args.bannerMessage.trim().slice(0, 500);
-    }
+    if (typeof args?.maintenanceMode === "boolean") changes.maintenanceMode = args.maintenanceMode;
+    if (typeof args?.bannerMessage === "string") changes.bannerMessage = args.bannerMessage.trim().slice(0, 500);
     if (Object.keys(changes).length === 0) {
       return { ok: false, error: "Guncellenecek gecerli alan belirtilmedi." };
     }
     const code = String(crypto.randomInt(1000, 10000));
     pendingActions.set(cleanPhone, {
+      kind: "settings",
       code,
-      changes,
+      payload: changes,
+      summary: "Ayar guncellemesi",
       expiresAt: Date.now() + PENDING_TTL_MS
     });
     return {
@@ -314,7 +376,41 @@ async function executeAdminTool(name, args, cleanPhone) {
       confirmationRequired: true,
       confirmationCode: code,
       pendingChanges: changes,
-      instruction: `Kullaniciya degisikligi ozetle ve 5 dakika icinde 'ONAY ${code}' (veya 'IPTAL') yazmasini iste.`
+      instruction: `Kullaniciya degisikligi ozetle ve 5 dk icinde 'ONAY ${code}' (veya 'IPTAL') yazmasini iste.`
+    };
+  }
+  if (name === "ultrahukuk_request_admin_action") {
+    const method = String(args?.method || "").toUpperCase();
+    const targetPath = String(args?.path || "").trim();
+    const summary = String(args?.summary || `${method} ${targetPath}`).trim();
+    if (!["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+      return { ok: false, error: "Sadece POST, PUT, PATCH veya DELETE desteklenir." };
+    }
+    if (!targetPath.startsWith("/api/admin/")) {
+      return { ok: false, error: "Rota /api/admin/ ile baslamalidir." };
+    }
+    let parsedBody;
+    if (args?.bodyJson && String(args.bodyJson).trim()) {
+      try {
+        parsedBody = JSON.parse(String(args.bodyJson));
+      } catch {
+        return { ok: false, error: "bodyJson gecerli bir JSON degil." };
+      }
+    }
+    const code = String(crypto.randomInt(1000, 10000));
+    pendingActions.set(cleanPhone, {
+      kind: "exec",
+      code,
+      payload: { method, path: targetPath, ...(parsedBody !== undefined ? { body: parsedBody } : {}) },
+      summary,
+      expiresAt: Date.now() + PENDING_TTL_MS
+    });
+    return {
+      ok: true,
+      confirmationRequired: true,
+      confirmationCode: code,
+      summary,
+      instruction: `Kullaniciya '${summary}' islemini ozetle ve 5 dk icinde 'ONAY ${code}' (veya 'IPTAL') yazmasini iste.`
     };
   }
   return { ok: false, error: `Bilinmeyen arac: ${name}` };
@@ -352,7 +448,7 @@ async function askGemini(prompt, cleanPhone, mode) {
   const contents = [...history, { role: "user", parts: [{ text: prompt }] }];
 
   const systemText = enableTools
-    ? "Sen DİLEK'sin — Ultrahukuk uygulamasının yetkili yönetici asistanısın. Kısa, net ve operasyonel Türkçe yanıt ver. Ultrahukuk durumu, ayarları, denetim kaydı veya değişiklik taleplerinde mutlaka ilgili aracı çağır. Yazma işlemlerinde aracın ürettiği 4 haneli ONAY kodunu ve yapılacak değişikliği açıkça yaz."
+    ? "Sen DİLEK'sin — Ultrahukuk uygulamasının tam yetkili yönetici asistanısın. Kısa, net, operasyonel Türkçe yanıt ver. Okuma işlemlerinde ultrahukuk_admin_read veya ultrahukuk_get_status kullan. Kullanıcı adı/e-posta ile bir yazma işlemi istenirse önce /api/admin/users okuyup doğru ID'yi bul, ardından ultrahukuk_request_admin_action ile 4 haneli ONAY kodu üretip kullanıcıya özetle. Kişisel asistana dönmek isteyenlere 'ALP' yazabileceğini hatırlat."
     : "Sen ALP'sin — kullanıcının kişisel WhatsApp asistanısın. Doğal, yardımsever ve öz Türkçe yanıt ver. Ultrahukuk yönetim komutları bu modda çalışmaz; kullanıcı Ultrahukuk işlemi isterse 'DİLEK' yazarak yönetim moduna geçebileceğini hatırlat.";
 
   const basePayload = {
@@ -361,40 +457,32 @@ async function askGemini(prompt, cleanPhone, mode) {
     ...(enableTools ? { tools: ADMIN_TOOLS } : {})
   };
 
-  const firstData = await callGeminiApi(basePayload);
-  const firstParts = firstData?.candidates?.[0]?.content?.parts || [];
-  const fnCallPart = firstParts.find((p) => p.functionCall);
+  let runningContents = [...contents];
 
-  if (!fnCallPart || !enableTools) {
-    const textPart = firstParts.find((p) => typeof p.text === "string");
-    return textPart?.text || "Şu an yanıt üretemedim, lütfen tekrar deneyin.";
-  }
+  for (let step = 0; step < 3; step++) {
+    const data = await callGeminiApi({ ...basePayload, contents: runningContents });
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const fnCallPart = parts.find((p) => p.functionCall);
 
-  const { name, args } = fnCallPart.functionCall;
-  const toolResult = await executeAdminTool(name, args || {}, cleanPhone);
+    if (!fnCallPart || !enableTools) {
+      const textPart = parts.find((p) => typeof p.text === "string");
+      return textPart?.text || "Şu an yanıt üretemedim, lütfen tekrar deneyin.";
+    }
 
-  const secondData = await callGeminiApi({
-    ...basePayload,
-    contents: [
-      ...contents,
-      { role: "model", parts: firstParts },
+    const { name, args } = fnCallPart.functionCall;
+    const toolResult = await executeAdminTool(name, args || {}, cleanPhone);
+
+    runningContents = [
+      ...runningContents,
+      { role: "model", parts },
       {
         role: "user",
-        parts: [
-          {
-            functionResponse: {
-              name,
-              response: toolResult
-            }
-          }
-        ]
+        parts: [{ functionResponse: { name, response: toolResult } }]
       }
-    ]
-  });
+    ];
+  }
 
-  const secondParts = secondData?.candidates?.[0]?.content?.parts || [];
-  const finalText = secondParts.find((p) => typeof p.text === "string")?.text;
-  return finalText || "İşlem tamamlandı.";
+  return "İşlem tamamlandı.";
 }
 
 async function logToSheet(payload) {
@@ -411,6 +499,7 @@ async function logToSheet(payload) {
 }
 
 async function sendWhatsAppMessage(to, body) {
+  const safeBody = String(body || "").slice(0, 3900);
   const url = `https://graph.facebook.com/v21.0/${WHATSAPP_PHONE_NUMBER_ID}/messages`;
   const response = await fetch(url, {
     method: "POST",
@@ -422,7 +511,7 @@ async function sendWhatsAppMessage(to, body) {
       messaging_product: "whatsapp",
       to,
       type: "text",
-      text: { body }
+      text: { body: safeBody }
     })
   });
 
