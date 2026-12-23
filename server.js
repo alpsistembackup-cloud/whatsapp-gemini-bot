@@ -1032,11 +1032,12 @@ app.get("/api/livekit/dilek-overview", async (req, res) => {
       return res.status(401).json({ ok: false, error: "Unauthorized" });
     }
 
+    const actorPhone = String(process.env.ADMIN_PHONES || process.env.ADMIN_PHONE || "905357742040").split(",")[0].replace(/\D+/g, "") || "905357742040";
     const [ovRes, ledRes, usrRes, stRes] = await Promise.allSettled([
-      execAdminGet("/api/admin/master-v41/overview", "livekit-voice"),
-      execAdminGet("/api/admin/lawyers/usage-and-cost-ledger", "livekit-voice"),
-      execAdminGet("/api/admin/users", "livekit-voice"),
-      callUltrahukukAdmin("/api/bot-admin/status", { actorPhone: "livekit-voice" }),
+      execAdminGet("/api/admin/master-v41/overview", actorPhone),
+      execAdminGet("/api/admin/lawyers/usage-and-cost-ledger", actorPhone),
+      execAdminGet("/api/admin/users", actorPhone),
+      callUltrahukukAdmin("/api/bot-admin/status", { actorPhone }),
     ]);
 
     const overview = ovRes.status === "fulfilled" ? (ovRes.value?.data ?? ovRes.value) : null;
