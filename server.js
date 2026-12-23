@@ -71,12 +71,12 @@ function appendSessionHistory(cleanPhone, mode, userText, modelText) {
 
 function trimToolResult(result) {
   const raw = JSON.stringify(result);
-  if (raw.length <= 12000) return result;
+  if (raw.length <= 13000) return result;
   return {
     ok: result?.ok ?? true,
     truncated: true,
     note: "Yanit cok buyuk oldugu icin kisaltildi.",
-    preview: raw.slice(0, 11500)
+    preview: raw.slice(0, 12500)
   };
 }
 
@@ -86,7 +86,8 @@ app.get("/health", (_req, res) => {
     model: GEMINI_MODEL,
     adminBridge: isBridgeReady(),
     modes: ["dilek", "alp"],
-    fullAdminExec: true
+    fullAdminExec: true,
+    capabilities: ["lawyers", "visitor-analytics", "full-admin"]
   });
 });
 
@@ -147,7 +148,7 @@ app.post("/webhook", async (req, res) => {
           mode = "dilek";
           if (!switchReq.rest) {
             replyText =
-              "DİLEK (Ultrahukuk Tam Yönetim) modu aktif. Tüm admin yetkileriyle komutlarınızı bekliyorum.\nKişisel asistana dönmek için 'ALP' yazın.";
+              "DİLEK (Ultrahukuk Tam Yönetim) modu aktif. Avukat hesapları, aktif/pasif işlemleri, web ziyaretçi takibi ve tüm admin komutları hazır.\nKişisel asistana dönmek için 'ALP' yazın.";
           } else {
             effectivePrompt = switchReq.rest;
           }
@@ -233,7 +234,7 @@ async function handlePendingConfirmation(cleanPhone, userText) {
       actorPhone: cleanPhone
     });
     if (!result.ok) {
-      return `[DİLEK] İşlem başarısız (${pending.summary}): ${result.error || JSON.stringify(result.data || result).slice(0, 300)}`;
+      return `[DİLEK] İşlem başarısız (${pending.summary}): ${result.error || JSON.stringify(result.data || result).slice(0, 350)}`;
     }
     const detail = JSON.stringify(result.data ?? result).slice(0, 800);
     return `[DİLEK] İşlem tamamlandı (${pending.summary}).\nSonuç: ${detail}`;
@@ -275,6 +276,14 @@ const ADMIN_TOOLS = [
   {
     functionDeclarations: [
       {
+        name: "ultrahukuk_get_web_visitors",
+        description: "Admin panelindeki web takip programindan siteye kac kisinin giris yaptigi, toplam ziyaret, tekil ziyaretci, toplam islem ve sayfa dagilimi verilerini (/api/admin/ops-hub/visitor-analytics) getirir."
+      },
+      {
+        name: "ultrahukuk_get_lawyers",
+        description: "Avukat kullanici hesaplarini, yeni kayitlari, aktif/pasif durumlarini, paketlerini, abonelik ve token/maliyet ozetini getirir."
+      },
+      {
         name: "ultrahukuk_get_status",
         description: "Ultrahukuk sunucusunun anlik calisma durumunu, uptime, bellek, bakim modu ve duyuru bandini getirir."
       },
@@ -284,16 +293,42 @@ const ADMIN_TOOLS = [
       },
       {
         name: "ultrahukuk_admin_read",
-        description: "Ultrahukuk admin GET rotalarini okur. Ornekler: /api/admin/users, /api/admin/system-telemetry, /api/admin/gemini-usage, /api/admin/agent-status, /api/admin/feature-flags, /api/admin/whitelist, /api/admin/data-breach-incidents, /api/admin/audit-log, /api/admin/release-readiness, /api/admin/health.",
+        description: "Diger Ultrahukuk admin GET rotalarini okur: /api/admin/users, /api/admin/system-telemetry, /api/admin/gemini-usage, /api/admin/agent-status, /api/admin/feature-flags, /api/admin/whitelist, /api/admin/packages, /api/admin/data-breach-incidents, /api/admin/audit-log, /api/admin/release-readiness, /api/admin/health.",
         parameters: {
           type: "OBJECT",
           properties: {
             path: {
               type: "STRING",
-              description: "Okunacak /api/admin/... rotasi (ornegin /api/admin/users)."
+              description: "Okunacak /api/admin/... rotasi."
             }
           },
           required: ["path"]
+        }
+      },
+      {
+        name: "ultrahukuk_request_lawyer_update",
+        description: "Bir avukat hesabini onaylamak (approve), aktif/pasif yapmak veya bilgilerini duzeltmek (status), token yuklemek (load_tokens) ya da silmek (delete) icin 4 haneli ONAY kodu olusturur. Once ultrahukuk_get_lawyers ile dogru lawyerId ve alan adlarini kontrol et.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            lawyerId: {
+              type: "STRING",
+              description: "Avukatin gercek ID degeri."
+            },
+            action: {
+              type: "STRING",
+              description: "Yapilacak islem: approve | status | load_tokens | delete"
+            },
+            patchJson: {
+              type: "STRING",
+              description: "status veya load_tokens islemi icin JSON govdesi (ornegin {\"status\":\"active\"} veya {\"status\":\"passive\"} veya {\"tokens\":50000})."
+            },
+            summary: {
+              type: "STRING",
+              description: "Kullaniciya gosterilecek kisa Turkce islem ozeti."
+            }
+          },
+          required: ["lawyerId", "action", "summary"]
         }
       },
       {
@@ -309,26 +344,14 @@ const ADMIN_TOOLS = [
       },
       {
         name: "ultrahukuk_request_admin_action",
-        description: "Ultrahukuk uzerinde yazma/degisiklik yapan herhangi bir admin rotasini (POST/PUT/PATCH/DELETE) calistirmak icin 4 haneli ONAY kodu olusturur. Ornek rotalar: POST /api/admin/extend-subscription, POST /api/admin/reset-hardware, POST /api/admin/whitelist, DELETE /api/admin/whitelist/:id, POST /api/admin/data-breach-incidents, PUT /api/admin/data-breach-incidents/:id/mark-reported, POST /api/admin/reissue-download/:userId.",
+        description: "Diger Ultrahukuk yazma/degisiklik admin rotalarini (POST/PUT/PATCH/DELETE) calistirmak icin 4 haneli ONAY kodu olusturur (ornegin POST /api/admin/extend-subscription, POST /api/admin/reset-hardware, POST /api/admin/whitelist, POST /api/admin/payments/:id/verify, POST /api/admin/packages/:id/toggle).",
         parameters: {
           type: "OBJECT",
           properties: {
-            method: {
-              type: "STRING",
-              description: "HTTP metodu: POST, PUT, PATCH veya DELETE."
-            },
-            path: {
-              type: "STRING",
-              description: "Hedef /api/admin/... rotasi."
-            },
-            bodyJson: {
-              type: "STRING",
-              description: "Opsiyonel JSON govdesi (ornegin {\"userId\":\"...\",\"days\":30})."
-            },
-            summary: {
-              type: "STRING",
-              description: "Kullaniciya gosterilecek kisa Turkce islem ozeti."
-            }
+            method: { type: "STRING", description: "POST, PUT, PATCH veya DELETE." },
+            path: { type: "STRING", description: "Hedef /api/admin/... rotasi." },
+            bodyJson: { type: "STRING", description: "Opsiyonel JSON govdesi." },
+            summary: { type: "STRING", description: "Kisa Turkce islem ozeti." }
           },
           required: ["method", "path", "summary"]
         }
@@ -338,6 +361,33 @@ const ADMIN_TOOLS = [
 ];
 
 async function executeAdminTool(name, args, cleanPhone) {
+  if (name === "ultrahukuk_get_web_visitors") {
+    const res = await callUltrahukukAdmin("/api/bot-admin/exec", {
+      method: "POST",
+      body: { method: "GET", path: "/api/admin/ops-hub/visitor-analytics" },
+      actorPhone: cleanPhone
+    });
+    return trimToolResult(res);
+  }
+  if (name === "ultrahukuk_get_lawyers") {
+    const [overview, ledger] = await Promise.all([
+      callUltrahukukAdmin("/api/bot-admin/exec", {
+        method: "POST",
+        body: { method: "GET", path: "/api/admin/master-v41/overview" },
+        actorPhone: cleanPhone
+      }),
+      callUltrahukukAdmin("/api/bot-admin/exec", {
+        method: "POST",
+        body: { method: "GET", path: "/api/admin/lawyers/usage-and-cost-ledger" },
+        actorPhone: cleanPhone
+      })
+    ]);
+    return trimToolResult({
+      ok: Boolean(overview?.ok || ledger?.ok),
+      overview: overview?.data ?? overview,
+      ledger: ledger?.data ?? ledger
+    });
+  }
   if (name === "ultrahukuk_get_status") {
     return trimToolResult(await callUltrahukukAdmin("/api/bot-admin/status", { actorPhone: cleanPhone }));
   }
@@ -355,6 +405,56 @@ async function executeAdminTool(name, args, cleanPhone) {
       actorPhone: cleanPhone
     });
     return trimToolResult(res);
+  }
+  if (name === "ultrahukuk_request_lawyer_update") {
+    const lawyerId = encodeURIComponent(String(args?.lawyerId || "").trim());
+    const action = String(args?.action || "").toLowerCase().trim();
+    const summary = String(args?.summary || `Avukat islemi (${action})`).trim();
+    if (!lawyerId) return { ok: false, error: "lawyerId gerekli." };
+
+    let method = "POST";
+    let path = "";
+    let body;
+
+    if (args?.patchJson && String(args.patchJson).trim()) {
+      try {
+        body = JSON.parse(String(args.patchJson));
+      } catch {
+        return { ok: false, error: "patchJson gecerli JSON degil." };
+      }
+    }
+
+    if (action === "approve") {
+      method = "POST";
+      path = `/api/admin/lawyers/${lawyerId}/approve`;
+    } else if (action === "status") {
+      method = "PUT";
+      path = `/api/admin/lawyers/${lawyerId}/status`;
+    } else if (action === "load_tokens") {
+      method = "POST";
+      path = `/api/admin/lawyers/${lawyerId}/load-tokens`;
+    } else if (action === "delete") {
+      method = "DELETE";
+      path = `/api/admin/lawyers/${lawyerId}`;
+    } else {
+      return { ok: false, error: "Gecersiz action: approve, status, load_tokens veya delete olmali." };
+    }
+
+    const code = String(crypto.randomInt(1000, 10000));
+    pendingActions.set(cleanPhone, {
+      kind: "exec",
+      code,
+      payload: { method, path, ...(body !== undefined ? { body } : {}) },
+      summary,
+      expiresAt: Date.now() + PENDING_TTL_MS
+    });
+    return {
+      ok: true,
+      confirmationRequired: true,
+      confirmationCode: code,
+      summary,
+      instruction: `Kullaniciya '${summary}' islemini ozetle ve 5 dk icinde 'ONAY ${code}' (veya 'IPTAL') yazmasini iste.`
+    };
   }
   if (name === "ultrahukuk_request_settings_update") {
     const changes = {};
@@ -448,7 +548,7 @@ async function askGemini(prompt, cleanPhone, mode) {
   const contents = [...history, { role: "user", parts: [{ text: prompt }] }];
 
   const systemText = enableTools
-    ? "Sen DİLEK'sin — Ultrahukuk uygulamasının tam yetkili yönetici asistanısın. Kısa, net, operasyonel Türkçe yanıt ver. Okuma işlemlerinde ultrahukuk_admin_read veya ultrahukuk_get_status kullan. Kullanıcı adı/e-posta ile bir yazma işlemi istenirse önce /api/admin/users okuyup doğru ID'yi bul, ardından ultrahukuk_request_admin_action ile 4 haneli ONAY kodu üretip kullanıcıya özetle. Kişisel asistana dönmek isteyenlere 'ALP' yazabileceğini hatırlat."
+    ? "Sen DİLEK'sin — Ultrahukuk uygulamasının tam yetkili yönetici asistanısın. Kısa, net, operasyonel Türkçe yanıt ver. Siteye kaç kişinin giriş yaptığı veya web takip istatistikleri sorulursa ultrahukuk_get_web_visitors kullan. Avukat hesapları, yeni kayıtlar, aktif/pasif durumları sorulursa ultrahukuk_get_lawyers kullan. Bir avukatı onaylamak, aktif/pasif yapmak veya bilgilerini düzeltmek istendiğinde önce ultrahukuk_get_lawyers ile gerçek ID ve alan adlarını bul, ardından ultrahukuk_request_lawyer_update ile 4 haneli ONAY kodu üretip özetle. Kişisel asistana dönmek için 'ALP' yazabileceğini hatırlat."
     : "Sen ALP'sin — kullanıcının kişisel WhatsApp asistanısın. Doğal, yardımsever ve öz Türkçe yanıt ver. Ultrahukuk yönetim komutları bu modda çalışmaz; kullanıcı Ultrahukuk işlemi isterse 'DİLEK' yazarak yönetim moduna geçebileceğini hatırlat.";
 
   const basePayload = {
