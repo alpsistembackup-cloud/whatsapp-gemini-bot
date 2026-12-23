@@ -123,37 +123,101 @@ function matchesQuery(item, terms) {
   return terms.some((t) => t.length >= 2 && text.includes(t));
 }
 
+function classifyAccount(raw) {
+  const str = (v) => String(v ?? "").trim().toUpperCase();
+  const lifecycle = str(raw.lifecycleStatus ?? raw.accountStatus ?? raw.status);
+  const approval = str(raw.approvalStatus);
+  const payment = str(raw.paymentStatus ?? raw.subscriptionStatus);
+  const isActiveFlag = raw.isActive ?? raw.active;
+  const approvedFlag = raw.approved ?? raw.isApproved;
+  const remainingTokens =
+    typeof raw.remainingTokens === "number"
+      ? raw.remainingTokens
+      : typeof raw.tokenBalance === "number"
+        ? raw.tokenBalance
+        : null;
+  const quota =
+    typeof raw.monthlyTokenQuota === "number"
+      ? raw.monthlyTokenQuota
+      : typeof raw.totalLoadedTokens === "number"
+        ? raw.totalLoadedTokens
+        : null;
+  const expiryRaw = raw.subscriptionEnd ?? raw.expiresAt;
+  const expiryMs = typeof expiryRaw === "string" && expiryRaw.trim() ? Date.parse(expiryRaw) : NaN;
+  const isExpired = !Number.isNaN(expiryMs) && expiryMs < Date.now();
+
+  if (
+    isActiveFlag === false ||
+    /PASSIVE|PASIF|SUSPENDED|DISABLED|INACTIVE|BLOCKED|DEACTIVATED|BANNED/.test(lifecycle)
+  ) {
+    return { unifiedStatus: "Pasife Alınmış", statusReason: lifecycle || "Hesap pasife alınmış" };
+  }
+
+  const needsApproval =
+    approvedFlag === false ||
+    /PENDING|AWAITING|UNAPPROVED|WAITING/.test(approval) ||
+    /PENDING|AWAITING/.test(lifecycle);
+  const needsPayment = /AWAITING_PAYMENT|UNPAID|PENDING_PAYMENT|PAYMENT_REQUIRED/.test(payment);
+  if (needsApproval || needsPayment) {
+    const reasons = [];
+    if (needsApproval) reasons.push("Hesap Onayı Bekliyor");
+    if (needsPayment) reasons.push("Ödeme Onayı Bekliyor (" + payment + ")");
+    return { unifiedStatus: "Onay Bekliyor", statusReason: reasons.join(" · ") };
+  }
+
+  const quotaDepleted = remainingTokens !== null && remainingTokens <= 0 && (quota === null || quota > 0);
+  if (quotaDepleted || isExpired) {
+    return {
+      unifiedStatus: "Kullanım Kotası Bitmiş",
+      statusReason: isExpired ? "Abonelik süresi dolmuş" : "Kalan kota 0"
+    };
+  }
+
+  return { unifiedStatus: "Aktif", statusReason: "Onaylı, ödemesi tamam ve kotası aktif" };
+}
+
 function extractCompactLawyers(overviewData, ledgerData, usersData) {
   const ov = overviewData && typeof overviewData === "object" ? overviewData : {};
-  const ld = ledgerData && typeof ledgerData === "object" ? ledgerData : {};
+  const byKey = new Map();
+  const mergeList = (list) => {
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const email = String(item.email || "").trim().toLowerCase();
+      const id = String(item.lawyerId || item.id || item.userId || "").trim();
+      const key = email || id;
+      if (!key) continue;
+      byKey.set(key, { ...(byKey.get(key) || {}), ...item });
+    }
+  };
 
-  const overviewLawyers = Array.isArray(ov.lawyers)
-    ? ov.lawyers.map(compactRecord)
-    : Array.isArray(ov.data?.lawyers)
-      ? ov.data.lawyers.map(compactRecord)
-      : [];
+  mergeList(toArray(usersData));
+  mergeList(toArray(ov.lawyers ?? ov.data?.lawyers));
+  mergeList(toArray(ledgerData));
 
-  const pendingRegistrations = Array.isArray(ov.pendingLawyers)
-    ? ov.pendingLawyers.map(compactRecord)
-    : Array.isArray(ov.applications)
-      ? ov.applications.map(compactRecord)
-      : [];
-
-  const ledgerList = toArray(ld).map(compactRecord);
-  const usersList = toArray(usersData).map(compactRecord);
+  const accounts = [];
+  for (const item of byKey.values()) {
+    const cls = classifyAccount(item);
+    accounts.push({
+      ...compactRecord(item),
+      paymentStatus: item.paymentStatus,
+      approvalStatus: item.approvalStatus,
+      lifecycleStatus: item.lifecycleStatus,
+      remainingTokens: item.remainingTokens ?? item.tokenBalance,
+      unifiedStatus: cls.unifiedStatus,
+      statusReason: cls.statusReason
+    });
+  }
 
   return {
     ok: true,
-    counts: {
-      overviewLawyers: overviewLawyers.length,
-      pendingRegistrations: pendingRegistrations.length,
-      ledgerLawyers: ledgerList.length,
-      registeredUsers: usersList.length
+    summaryCounts: {
+      toplam: accounts.length,
+      aktif: accounts.filter((a) => a.unifiedStatus === "Aktif").length,
+      onayBekliyor: accounts.filter((a) => a.unifiedStatus === "Onay Bekliyor").length,
+      pasifeAlinmis: accounts.filter((a) => a.unifiedStatus === "Pasife Alınmış").length,
+      kullanimKotasiBitmis: accounts.filter((a) => a.unifiedStatus === "Kullanım Kotası Bitmiş").length
     },
-    lawyers: overviewLawyers,
-    pendingRegistrations,
-    ledger: ledgerList,
-    registeredUsers: usersList
+    accounts
   };
 }
 
@@ -164,7 +228,7 @@ app.get("/health", (_req, res) => {
     adminBridge: isBridgeReady(),
     modes: ["dilek", "alp"],
     fullAdminExec: true,
-    capabilities: ["lawyers-compact", "lawyer-diagnostics", "visitor-analytics", "full-admin", "4digit-confirm"]
+    capabilities: ["lawyers-compact", "lawyer-diagnostics", "visitor-analytics", "full-admin", "4digit-confirm", "unified-4state-status"]
   });
 });
 
@@ -663,7 +727,7 @@ async function askGemini(prompt, cleanPhone, mode) {
   const contents = [...history, { role: "user", parts: [{ text: prompt }] }];
 
   const systemText = enableTools
-    ? "Sen DİLEK'sin — Ultrahukuk uygulamasının tam yetkili yönetici asistanısın. Kısa, net, operasyonel Türkçe yanıt ver. Yanıtlarında asla teknik araç/fonksiyon adı yazma. Bir avukatın neden hata aldığı veya hesap detayı sorulursa ultrahukuk_diagnose_lawyer kullan; bulduğun gerçek verileri (abonelik tarihi, donanım kilidi, token/kota, beyaz liste, log kayıtları, sistem telemetrisi) somut şekilde raporla ve çözüm öner. Web takip için ultrahukuk_get_web_visitors; avukat listesi için ultrahukuk_get_lawyers kullan."
+    ? "Sen DİLEK'sin — Ultrahukuk uygulamasının tam yetkili yönetici asistanısın. Kısa, net, operasyonel Türkçe yanıt ver. Yanıtlarında asla teknik araç/fonksiyon adı yazma. Bir avukatın neden hata aldığı veya hesap detayı sorulursa ultrahukuk_diagnose_lawyer kullan; bulduğun gerçek verileri (abonelik tarihi, donanım kilidi, token/kota, beyaz liste, log kayıtları, sistem telemetrisi) somut şekilde raporla ve çözüm öner. Web takip için ultrahukuk_get_web_visitors; avukat listesi için ultrahukuk_get_lawyers kullan ve her kullanıcıyı mutlaka 4 standart kategoriye göre (Aktif, Onay Bekliyor, Pasife Alınmış, Kullanım Kotası Bitmiş) unifiedStatus + statusReason alanlarıyla gruplayarak raporla."
     : "Sen ALP'sin — kullanıcının kişisel WhatsApp asistanısın. Doğal, yardımsever ve öz Türkçe yanıt ver. Ultrahukuk yönetim komutları bu modda çalışmaz; kullanıcı Ultrahukuk işlemi isterse 'DİLEK' yazarak yönetim moduna geçebileceğini hatırlat.";
 
   const basePayload = {
