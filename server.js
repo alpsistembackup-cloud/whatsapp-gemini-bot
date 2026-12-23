@@ -231,7 +231,7 @@ app.get("/health", (_req, res) => {
     adminBridge: isBridgeReady(),
     modes: ["dilek", "alp"],
     fullAdminExec: true,
-    capabilities: ["lawyers-compact", "lawyer-diagnostics", "visitor-analytics", "full-admin", "4digit-confirm", "unified-4state-status", "voice-in-out"]
+    capabilities: ["lawyers-compact", "lawyer-diagnostics", "visitor-analytics", "full-admin", "4digit-confirm", "unified-4state-status", "voice-in-out","whatsapp-live-call"]
   });
 });
 
@@ -263,6 +263,18 @@ app.get("/webhook", (req, res) => {
 });
 
 app.post("/webhook", async (req, res) => {
+  try {
+    const _callEntries = Array.isArray(req.body?.entry) ? req.body.entry : [];
+    for (const _e of _callEntries) {
+      for (const _ch of (Array.isArray(_e?.changes) ? _e.changes : [])) {
+        if (Array.isArray(_ch?.value?.calls) && _ch.value.calls.length > 0) {
+          handleWhatsAppCallWebhook(_ch.value).catch((err) => console.error("[WA-CALL] Async hata:", err?.message || err));
+        }
+      }
+    }
+  } catch (err) {
+    console.error("[WA-CALL] Parse hatasi:", err?.message || err);
+  }
   res.sendStatus(200);
 
   let from = "";
@@ -1013,3 +1025,70 @@ async function sendWhatsAppAudio(to, mp3Buffer) {
 app.listen(PORT, () => {
   console.log(`[READY] WhatsApp-Gemini Webhook portu: ${PORT}`);
 });
+
+// === LIVEKIT WHATSAPP CALLING CONNECTOR (AUTO-ADDED) ===
+async function handleWhatsAppCallWebhook(value) {
+  const calls = Array.isArray(value?.calls) ? value.calls : [];
+  if (!calls.length) return;
+
+  const lkUrl = (process.env.LIVEKIT_URL || "").trim();
+  const lkKey = (process.env.LIVEKIT_API_KEY || "").trim();
+  const lkSecret = (process.env.LIVEKIT_API_SECRET || "").trim();
+  const lkAgent = (process.env.LIVEKIT_AGENT_NAME || "").trim();
+  const waToken = (process.env.WHATSAPP_TOKEN || "").trim();
+  const waPhoneId = (value?.metadata?.phone_number_id || process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim();
+  const waApiVer = (process.env.WHATSAPP_CALL_API_VERSION || "24.0").trim();
+
+  if (!lkUrl || !lkKey || !lkSecret) {
+    console.error("[WA-CALL] LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET eksik.");
+    return;
+  }
+
+  const sdk = await import("livekit-server-sdk");
+  const { LiveKitAPI, RoomAgentDispatch } = sdk;
+  const api = new LiveKitAPI({ url: lkUrl, apiKey: lkKey, apiSecret: lkSecret });
+
+  let userInitiatedReason = 2;
+  try {
+    const proto = await import("@livekit/protocol");
+    if (proto?.DisconnectWhatsAppCallRequest_DisconnectReason?.USER_INITIATED !== undefined) {
+      userInitiatedReason = proto.DisconnectWhatsAppCallRequest_DisconnectReason.USER_INITIATED;
+    }
+  } catch {}
+
+  const contacts = Array.isArray(value?.contacts) ? value.contacts : [];
+  const callerName = contacts[0]?.profile?.name || "WhatsApp Arayan";
+
+  for (const call of calls) {
+    const callId = call?.id;
+    const ev = (call?.event || "").toLowerCase();
+    const fromDigits = String(call?.from || "unknown").replace(/\D+/g, "") || "unknown";
+
+    try {
+      if (ev === "connect" && call?.session?.sdp) {
+        const opts = {
+          whatsappPhoneNumberId: waPhoneId,
+          whatsappApiKey: waToken,
+          whatsappCloudApiVersion: waApiVer,
+          whatsappCallId: callId,
+          sdp: { type: "offer", sdp: call.session.sdp },
+          participantIdentity: `wa-${fromDigits}`,
+          participantName: callerName,
+          roomName: `wa-call-${String(callId).slice(-12)}`,
+        };
+        if (lkAgent) {
+          opts.agents = [new RoomAgentDispatch({ agentName: lkAgent })];
+        }
+        const res = await api.connector.acceptWhatsAppCall(opts);
+        console.log("[WA-CALL] Baglandi:", { callId, from: fromDigits, roomName: res?.roomName || opts.roomName, agent: lkAgent || "(default)" });
+      } else if (ev === "terminate" && callId) {
+        await api.connector.disconnectWhatsAppCall(callId, "", userInitiatedReason);
+        console.log("[WA-CALL] Sonlandirildi:", { callId, from: fromDigits });
+      } else {
+        console.log("[WA-CALL] Diger arama olayi:", { callId, event: ev, status: call?.status });
+      }
+    } catch (err) {
+      console.error("[WA-CALL] Hata:", { callId, event: ev, message: err?.message || String(err) });
+    }
+  }
+}
