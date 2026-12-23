@@ -1,4 +1,5 @@
 import "dotenv/config";
+import crypto from "crypto";
 import express from "express";
 
 const app = express();
@@ -7,15 +8,40 @@ app.use(express.json());
 const {
   PORT = 3000,
   GEMINI_API_KEY,
-  GEMINI_MODEL = "gemini-2.5-flash",
+  GEMINI_MODEL = "gemini-3.5-flash-lite",
   WHATSAPP_TOKEN,
   WHATSAPP_PHONE_NUMBER_ID,
   WHATSAPP_VERIFY_TOKEN,
-  SHEETS_WEBHOOK_URL
+  SHEETS_WEBHOOK_URL,
+  ULTRAHUKUK_API_BASE = "",
+  ASISTAN_BOT_ADMIN_SECRET = "",
+  ALLOWED_ADMIN_PHONES = "905357742040"
 } = process.env;
 
+const adminPhoneSet = new Set(
+  ALLOWED_ADMIN_PHONES.split(",")
+    .map((p) => p.replace(/\D/g, ""))
+    .filter(Boolean)
+);
+
+const pendingActions = new Map();
+const PENDING_TTL_MS = 5 * 60 * 1000;
+
+function isAdminPhone(phone) {
+  const clean = String(phone || "").replace(/\D/g, "");
+  return Boolean(clean && adminPhoneSet.has(clean));
+}
+
+function isBridgeReady() {
+  return Boolean(ULTRAHUKUK_API_BASE.trim() && ASISTAN_BOT_ADMIN_SECRET.trim());
+}
+
 app.get("/health", (_req, res) => {
-  res.json({ ok: true, model: GEMINI_MODEL });
+  res.json({
+    ok: true,
+    model: GEMINI_MODEL,
+    adminBridge: isBridgeReady()
+  });
 });
 
 app.get("/privacy", (_req, res) => {
@@ -33,7 +59,6 @@ app.get("/data-deletion", (_req, res) => {
 </body></html>`);
 });
 
-// Meta Webhook Dogrulama (GET)
 app.get("/webhook", (req, res) => {
   const mode = req.query["hub.mode"];
   const token = req.query["hub.verify_token"];
@@ -46,7 +71,6 @@ app.get("/webhook", (req, res) => {
   return res.sendStatus(403);
 });
 
-// Gelen WhatsApp Mesajlarini Yakalama (POST)
 app.post("/webhook", async (req, res) => {
   res.sendStatus(200);
 
@@ -61,7 +85,21 @@ app.post("/webhook", async (req, res) => {
     if (!userText) return;
 
     console.log("[GELEN]", from, userText);
-    const replyText = await askGemini(userText);
+
+    let replyText = "";
+    const cleanPhone = String(from).replace(/\D/g, "");
+
+    if (isAdminPhone(cleanPhone)) {
+      const confirmationReply = await handlePendingConfirmation(cleanPhone, userText);
+      if (confirmationReply) {
+        replyText = confirmationReply;
+      }
+    }
+
+    if (!replyText) {
+      replyText = await askGemini(userText, cleanPhone);
+    }
+
     await sendWhatsAppMessage(from, replyText);
     console.log("[YANIT]", from, replyText);
     await logToSheet({ from, userText, replyText, status: "Başarılı" });
@@ -72,6 +110,229 @@ app.post("/webhook", async (req, res) => {
     }
   }
 });
+
+async function handlePendingConfirmation(cleanPhone, userText) {
+  const pending = pendingActions.get(cleanPhone);
+  if (!pending) return null;
+
+  if (Date.now() > pending.expiresAt) {
+    pendingActions.delete(cleanPhone);
+    return "Bekleyen yönetim işleminin süresi doldu (5 dk). İşlemi tekrar talep edebilirsiniz.";
+  }
+
+  if (/^(iptal|İPTAL|cancel)$/i.test(userText)) {
+    pendingActions.delete(cleanPhone);
+    return "Bekleyen Ultrahukuk yönetim işlemi iptal edildi.";
+  }
+
+  const match = userText.match(/^onay\s+(\d{4})$/i);
+  if (!match) return null;
+
+  if (match[1] !== pending.code) {
+    return `Onay kodu eşleşmedi. İşlemi tamamlamak için 'ONAY ${pending.code}' yazın veya 'IPTAL' gönderin.`;
+  }
+
+  pendingActions.delete(cleanPhone);
+  const result = await callUltrahukukAdmin("/api/bot-admin/settings", {
+    method: "POST",
+    body: pending.changes,
+    actorPhone: cleanPhone
+  });
+
+  if (!result.ok) {
+    return `Ultrahukuk ayarı güncellenemedi: ${result.error || "Bilinmeyen hata"}`;
+  }
+
+  const summary = Object.entries(result.applied || pending.changes)
+    .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
+    .join(", ");
+  return `Ultrahukuk ayarı güncellendi (${summary}).`;
+}
+
+async function callUltrahukukAdmin(path, { method = "GET", body, actorPhone }) {
+  if (!isBridgeReady()) {
+    return { ok: false, error: "Ultrahukuk yönetim köprüsü yapılandırılmamış." };
+  }
+
+  const base = ULTRAHUKUK_API_BASE.replace(/\/+$/, "");
+  const headers = {
+    "x-bot-admin-secret": ASISTAN_BOT_ADMIN_SECRET,
+    Authorization: `Bearer ${ASISTAN_BOT_ADMIN_SECRET}`,
+    "x-admin-phone": actorPhone
+  };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  const response = await fetch(`${base}${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined
+  });
+
+  const text = await response.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { ok: false, error: `HTTP ${response.status}: ${text.slice(0, 200)}` };
+  }
+}
+
+const ADMIN_TOOLS = [
+  {
+    functionDeclarations: [
+      {
+        name: "ultrahukuk_get_status",
+        description: "Ultrahukuk sunucusunun anlik calisma durumunu, uptime, bellek, bakim modu ve duyuru bandini getirir."
+      },
+      {
+        name: "ultrahukuk_get_settings",
+        description: "Ultrahukuk bakim modu ve duyuru bandi ayarlarini okur."
+      },
+      {
+        name: "ultrahukuk_get_audit",
+        description: "Ultrahukuk bot-admin uzerinden yapilan son yonetim degisikliklerinin denetim kaydini (audit log) getirir."
+      },
+      {
+        name: "ultrahukuk_request_settings_update",
+        description: "Ultrahukuk bakim modunu (maintenanceMode) veya duyuru bandini (bannerMessage) degistirmek icin 4 haneli ONAY kodu olusturur. Degisikligi hemen uygulamaz.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            maintenanceMode: {
+              type: "BOOLEAN",
+              description: "Bakim modu acik (true) veya kapali (false)."
+            },
+            bannerMessage: {
+              type: "STRING",
+              description: "Uygulama ust duyuru bandi metni (temizlemek icin bos string)."
+            }
+          }
+        }
+      }
+    ]
+  }
+];
+
+async function executeAdminTool(name, args, cleanPhone) {
+  if (name === "ultrahukuk_get_status") {
+    return await callUltrahukukAdmin("/api/bot-admin/status", { actorPhone: cleanPhone });
+  }
+  if (name === "ultrahukuk_get_settings") {
+    return await callUltrahukukAdmin("/api/bot-admin/settings", { actorPhone: cleanPhone });
+  }
+  if (name === "ultrahukuk_get_audit") {
+    return await callUltrahukukAdmin("/api/bot-admin/audit", { actorPhone: cleanPhone });
+  }
+  if (name === "ultrahukuk_request_settings_update") {
+    const changes = {};
+    if (typeof args?.maintenanceMode === "boolean") {
+      changes.maintenanceMode = args.maintenanceMode;
+    }
+    if (typeof args?.bannerMessage === "string") {
+      changes.bannerMessage = args.bannerMessage.trim().slice(0, 500);
+    }
+    if (Object.keys(changes).length === 0) {
+      return { ok: false, error: "Guncellenecek gecerli alan belirtilmedi." };
+    }
+    const code = String(crypto.randomInt(1000, 10000));
+    pendingActions.set(cleanPhone, {
+      code,
+      changes,
+      expiresAt: Date.now() + PENDING_TTL_MS
+    });
+    return {
+      ok: true,
+      confirmationRequired: true,
+      confirmationCode: code,
+      pendingChanges: changes,
+      instruction: `Kullaniciya degisikligi ozetle ve 5 dakika icinde 'ONAY ${code}' (veya 'IPTAL') yazmasini iste.`
+    };
+  }
+  return { ok: false, error: `Bilinmeyen arac: ${name}` };
+}
+
+async function callGeminiApi(payload) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
+  let lastStatus = 0;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+
+    if (response.ok) {
+      return await response.json();
+    }
+
+    lastStatus = response.status;
+    if ((response.status === 503 || response.status === 429) && attempt < 2) {
+      await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+      continue;
+    }
+    throw new Error(`Gemini API hatasi: ${response.status}`);
+  }
+
+  throw new Error(`Gemini API hatasi: ${lastStatus}`);
+}
+
+async function askGemini(prompt, cleanPhone) {
+  const enableTools = isAdminPhone(cleanPhone) && isBridgeReady();
+  const contents = [{ role: "user", parts: [{ text: prompt }] }];
+
+  const basePayload = {
+    contents,
+    ...(enableTools
+      ? {
+          systemInstruction: {
+            parts: [
+              {
+                text: "Sen Asistan'sin. Yetkili yoneticiyle WhatsApp uzerinden konusuyorsun. Ultrahukuk durumu, ayarlari, denetim kaydi veya ayar degisikligi istendiginde ilgili araci kullan. Yazma islemlerinde arac sana bir ONAY kodu verecektir; bu kodu ve yapilacak degisikligi kullaniciya net sekilde bildir."
+              }
+            ]
+          },
+          tools: ADMIN_TOOLS
+        }
+      : {})
+  };
+
+  const firstData = await callGeminiApi(basePayload);
+  const firstParts = firstData?.candidates?.[0]?.content?.parts || [];
+  const fnCallPart = firstParts.find((p) => p.functionCall);
+
+  if (!fnCallPart || !enableTools) {
+    const textPart = firstParts.find((p) => typeof p.text === "string");
+    return textPart?.text || "Su an yanit uretemedim, lutfen tekrar deneyin.";
+  }
+
+  const { name, args } = fnCallPart.functionCall;
+  const toolResult = await executeAdminTool(name, args || {}, cleanPhone);
+
+  const secondData = await callGeminiApi({
+    ...basePayload,
+    contents: [
+      ...contents,
+      { role: "model", parts: firstParts },
+      {
+        role: "user",
+        parts: [
+          {
+            functionResponse: {
+              name,
+              response: toolResult
+            }
+          }
+        ]
+      }
+    ]
+  });
+
+  const secondParts = secondData?.candidates?.[0]?.content?.parts || [];
+  const finalText = secondParts.find((p) => typeof p.text === "string")?.text;
+  return finalText || "Islem tamamlandi.";
+}
 
 async function logToSheet(payload) {
   if (!SHEETS_WEBHOOK_URL) return;
@@ -84,27 +345,6 @@ async function logToSheet(payload) {
   } catch (err) {
     console.error("[HATA] Google Sheets kaydi basarisiz:", err.message);
   }
-}
-
-async function askGemini(prompt) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts: [{ text: prompt }] }]
-    })
-  });
-
-  if (!response.ok) {
-    throw new Error(`Gemini API hatasi: ${response.status}`);
-  }
-
-  const data = await response.json();
-  return (
-    data?.candidates?.[0]?.content?.parts?.[0]?.text ||
-    "Su an yanit uretemedim, lutfen tekrar deneyin."
-  );
 }
 
 async function sendWhatsAppMessage(to, body) {
